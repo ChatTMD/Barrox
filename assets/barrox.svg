@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <defs>
+    <linearGradient id="sky" x1="0.05" y1="0" x2="0.86" y2="1">
+      <stop stop-color="#25d9d3"/>
+      <stop offset=".52" stop-color="#327aff"/>
+      <stop offset="1" stop-color="#6943ef"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="46" height="46" rx="12" fill="url(#sky)"/>
+  <circle cx="31.8" cy="14.7" r="4.1" fill="#fff"/>
+  <path fill="#fff" fill-rule="evenodd" d="M8.7 31.6 18 15.2Q20.2 11.4 22.5 15.2L29 26.3 31 23.4Q32.7 21 34.4 23.6L39.6 31.8Q41.6 35.5 37.2 35.5H11.2Q6.4 35.5 8.7 31.6Z
+    M18.2 23.1Q18.2 21.8 19.4 22.5L25.2 26Q26.2 26.7 25.2 27.4L19.4 30.9Q18.2 31.6 18.2 30.3Z"/>
+</svg>

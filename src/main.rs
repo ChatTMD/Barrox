@@ -1,0 +1,490 @@
+#![windows_subsystem = "windows"]
+mod cache;
+mod cache_settings;
+mod checkbox;
+mod dialog;
+mod draw;
+mod frame;
+mod hover;
+mod icons;
+mod id;
+mod panel;
+mod registry;
+mod theme;
+
+use panel::{Action, Panel};
+use std::ptr::{null, null_mut};
+use std::time::Instant;
+use windows_sys::{
+    w,
+    Win32::{
+        Foundation::*,
+        Graphics::{Gdi::*, GdiPlus::*},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+};
+
+unsafe fn paint_surface(
+    hwnd: HWND,
+    shape: frame::Shape,
+    opacity: u8,
+    render: impl FnOnce(&draw::Canvas),
+) {
+    let mut ps = PAINTSTRUCT::default();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let mut rc = RECT::default();
+    GetClientRect(hwnd, &mut rc);
+    if rc.right > 0 && rc.bottom > 0 && IsIconic(hwnd) == 0 {
+        let mem = CreateCompatibleDC(dc);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: rc.right,
+                biHeight: -rc.bottom,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if !bitmap.is_null() && !mem.is_null() {
+            let old = SelectObject(mem, bitmap);
+            let scale = GetDpiForWindow(hwnd) as f32 / 96.;
+            {
+                let canvas = draw::Canvas::new(mem, scale);
+                canvas.translate(frame::PAD, frame::PAD);
+                render(&canvas);
+            }
+            GdiFlush();
+            let pixels = std::slice::from_raw_parts_mut(
+                bits.cast::<u32>(),
+                rc.right as usize * rc.bottom as usize,
+            );
+            shape.composite(pixels, rc.right as usize, scale);
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: opacity,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let size = SIZE {
+                cx: rc.right,
+                cy: rc.bottom,
+            };
+            UpdateLayeredWindow(
+                hwnd,
+                null_mut(),
+                null(),
+                &size,
+                mem,
+                &POINT::default(),
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+            SelectObject(mem, old);
+        }
+        if !bitmap.is_null() {
+            DeleteObject(bitmap);
+        }
+        if !mem.is_null() {
+            DeleteDC(mem);
+        }
+    }
+    EndPaint(hwnd, &ps);
+}
+
+unsafe fn update_hover(hwnd: HWND, panel: &mut Panel, action: Option<Action>) {
+    if panel.hover.set(action, Instant::now()) {
+        SetTimer(hwnd, 1, 16, None);
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+unsafe fn trigger(hwnd: HWND, ptr: *mut Panel, action: Action) {
+    match action {
+        Action::Minimize => {
+            ShowWindow(hwnd, SW_MINIMIZE);
+            return;
+        }
+        Action::Close => {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return;
+        }
+        Action::AppIcons => {
+            let wanted = !(*ptr).app_icons.checked();
+            let actual = registry::set_app_icons(wanted);
+            (*ptr).app_icons.set_checked(actual, Instant::now());
+            if actual != wanted {
+                dialog::error(
+                    hwnd,
+                    (*ptr).theme.mode,
+                    "无法更改应用图标显示",
+                    "资源管理器未保存此次更改，请检查文件夹选项。".into(),
+                );
+            }
+        }
+        Action::Theme(mode) => {
+            if mode != (*ptr).theme.mode {
+                (*ptr).act(action);
+                if let Err(e) = mode.save() {
+                    dialog::error(
+                        hwnd,
+                        mode,
+                        "无法保存主题",
+                        format!("本次切换仍然有效，下次启动时可能无法恢复。\n{e}"),
+                    );
+                }
+            }
+        }
+        Action::CacheTool(tool) => {
+            if let Some(page) = (*ptr).cache.clone() {
+                page.run(hwnd, tool, (*ptr).theme.mode);
+                (*ptr).update_cache(tool);
+            }
+        }
+        _ => {
+            (*ptr).act(action);
+            if let Some(reason) = (*ptr).error.take() {
+                dialog::error(hwnd, (*ptr).theme.mode, "未能更新缩略图设置", reason);
+            }
+        }
+    }
+    // Pages, dialogs and wheel scrolling can change the action under a stationary pointer.
+    let mut point = POINT::default();
+    let action = if GetCursorPos(&mut point) != 0 && WindowFromPoint(point) == hwnd {
+        ScreenToClient(hwnd, &mut point);
+        let (x, y) = frame::local(point.x, point.y, GetDpiForWindow(hwnd));
+        (*ptr).hit(x, y)
+    } else {
+        None
+    };
+    (*ptr).hover.set(action, Instant::now());
+    if (*ptr).moving() {
+        SetTimer(hwnd, 1, 16, None);
+    }
+    InvalidateRect(hwnd, null(), 0);
+}
+unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let info = &*(lp as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, info.lpCreateParams as isize);
+    }
+    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Panel;
+    if state.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    match msg {
+        WM_ACTIVATE if wp as u16 as u32 != WA_INACTIVE => {
+            let actual = registry::app_icons_visible();
+            if (*state).app_icons.checked() != actual {
+                (*state).app_icons = checkbox::Checkbox::new(actual);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_CREATE => {
+            (*state).monitor = cache_settings::Monitor::start(hwnd).ok();
+            if (*state).monitor.is_none() {
+                (*state).usage = cache_settings::Usage::new(None, None);
+            }
+        }
+        cache_settings::USAGE_READY => {
+            if let Some(usage) = (*state)
+                .monitor
+                .as_ref()
+                .and_then(cache_settings::Monitor::latest)
+            {
+                if usage != (*state).usage {
+                    (*state).usage = usage;
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+        }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: lp as i16 as i32,
+                y: (lp >> 16) as i16 as i32,
+            };
+            ScreenToClient(hwnd, &mut pt);
+            let (x, y) = frame::local(pt.x, pt.y, GetDpiForWindow(hwnd));
+            if !frame::MAIN.contains(x, y) {
+                return HTTRANSPARENT as isize;
+            }
+            if y < panel::CAPTION && (*state).hit(x, y).is_none() {
+                return HTCAPTION as isize;
+            }
+            return HTCLIENT as isize;
+        }
+        WM_PAINT => paint_surface(hwnd, frame::MAIN, 255, |c| (*state).paint(c)),
+        WM_ERASEBKGND => return 1,
+        WM_DESTROY => {
+            (*state).monitor = None;
+            PostQuitMessage(0);
+        }
+        WM_DPICHANGED => {
+            let r = &*(lp as *const RECT);
+            let size = frame::MAIN.size(wp as u16 as u32);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                r.left,
+                r.top,
+                size.cx,
+                size.cy,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            InvalidateRect(hwnd, null(), 0);
+        }
+        WM_TIMER => {
+            if !(*state).moving() {
+                KillTimer(hwnd, 1);
+            }
+            InvalidateRect(hwnd, null(), 0);
+        }
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let (x, y) = frame::local(
+                lp as i16 as i32,
+                (lp >> 16) as i16 as i32,
+                GetDpiForWindow(hwnd),
+            );
+            let action = (*state).hit(x, y);
+            update_hover(hwnd, &mut *state, action);
+            SetCursor(LoadCursorW(
+                null_mut(),
+                if action.is_some() {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                },
+            ));
+            if msg == WM_MOUSEMOVE {
+                TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                });
+            } else if msg == WM_LBUTTONDOWN {
+                (*state).pressed = action;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+            } else {
+                let pressed = (*state).pressed.take();
+                ReleaseCapture();
+                if let Some(a) = pressed.filter(|_| action == pressed) {
+                    trigger(hwnd, state, a);
+                }
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+        WM_CAPTURECHANGED => {
+            (*state).pressed = None;
+            InvalidateRect(hwnd, null(), 0);
+        }
+        0x02a3 => {
+            update_hover(hwnd, &mut *state, None);
+        } // WM_MOUSELEAVE
+        WM_MOUSEWHEEL => trigger(
+            hwnd,
+            state,
+            if (wp >> 16) as i16 > 0 {
+                Action::Prev
+            } else {
+                Action::Next
+            },
+        ),
+        WM_KEYDOWN => match wp as u16 {
+            VK_ESCAPE if (*state).cache.is_some() => {
+                trigger(hwnd, state, Action::CacheTool(cache_settings::Tool::Back))
+            }
+            VK_ESCAPE => {
+                DestroyWindow(hwnd);
+            }
+            VK_LEFT => trigger(hwnd, state, Action::Prev),
+            VK_RIGHT => trigger(hwnd, state, Action::Next),
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        },
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+unsafe fn start_graphics() -> usize {
+    let mut token = 0;
+    let input = GdiplusStartupInput {
+        GdiplusVersion: 1,
+        ..Default::default()
+    };
+    GdiplusStartup(&mut token, &input, null_mut());
+    token
+}
+fn main() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = GetModuleHandleW(null());
+        let title = w!("Barrox");
+        let name =
+            if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--preview")) {
+                w!("barrox.ThumbnailSettings.Preview")
+            } else {
+                w!("barrox.ThumbnailSettings")
+            };
+        let other = FindWindowW(name, null());
+        if !other.is_null() {
+            ShowWindow(other, SW_RESTORE);
+            SetForegroundWindow(other);
+            return;
+        }
+        use windows::Win32::System::Com::*;
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let token = start_graphics();
+        let wc = WNDCLASSW {
+            hInstance: instance,
+            hIcon: LoadIconW(instance, 1usize as _),
+            lpszClassName: name,
+            lpfnWndProc: Some(window),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let style = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX;
+        let SIZE { cx: w, cy: h } = frame::MAIN.size(GetDpiForSystem());
+        let mut state = Box::new(Panel::new());
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED,
+            name,
+            title,
+            style,
+            (GetSystemMetrics(SM_CXSCREEN) - w) / 2,
+            (GetSystemMetrics(SM_CYSCREEN) - h) / 2,
+            w,
+            h,
+            null_mut(),
+            null_mut(),
+            instance,
+            (&raw mut *state).cast(),
+        );
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_SHOW);
+            InvalidateRect(hwnd, null(), 0);
+            UpdateWindow(hwnd);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        } else {
+            dialog::error(
+                null_mut(),
+                state.theme.mode,
+                "无法打开设置窗口",
+                std::io::Error::last_os_error().to_string(),
+            );
+        }
+        GdiplusShutdown(token);
+        if com.is_ok() {
+            CoUninitialize();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn render_settings() {
+    unsafe {
+        let token = start_graphics();
+        let dc = GetDC(null_mut());
+        let mem = CreateCompatibleDC(dc);
+        // Render at 200% with the same transparent frame as the layered window.
+        const DPI: u32 = 192;
+        const SCALE: f32 = DPI as f32 / 96.;
+        const PARGB: i32 = 0x000e200b;
+        let SIZE { cx, cy } = frame::MAIN.size(DPI);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: cx,
+                biHeight: -cy,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        assert!(!bitmap.is_null() && !mem.is_null());
+        let mut panel = Panel::from_saved(registry::Selection::new());
+        for (index, path) in [
+            (0, w!("target/settings.png")),
+            (1, w!("target/settings-video.png")),
+            (2, w!("target/settings-cache.png")),
+            (3, w!("target/settings-hover.png")),
+            (4, w!("target/settings-applied.png")),
+            (5, w!("target/settings-partial.png")),
+            (6, w!("target/settings-empty.png")),
+            (7, w!("target/settings-edited.png")),
+        ] {
+            if index == 7 {
+                panel = Panel::from_saved(registry::formats().collect());
+                panel.act(Action::Chip("jpg"));
+            }
+            if index == 5 {
+                panel = Panel::from_saved(registry::Selection::from(["mov", "heic"]));
+            }
+            if index == 6 {
+                panel = Panel::from_saved(registry::Selection::new());
+                panel.act(Action::Group(0));
+                panel.act(Action::Group(1));
+            }
+            if index == 4 {
+                panel = Panel::from_saved(registry::formats().collect());
+                panel.app_icons = checkbox::Checkbox::new(true);
+            }
+            if index == 2 {
+                panel = Panel::from_saved(registry::Selection::new());
+                panel.act(Action::Cache);
+                let p = panel.cache.as_mut().unwrap();
+                p.dir = r"C:\Users\User\AppData\LocalLow\barrox-thumbnails-v1".into();
+                p.system = r"C:\Users\User\AppData\Local\Microsoft\Windows\Explorer".into();
+            }
+            if index == 3 {
+                panel.update_cache(cache_settings::Tool::Back);
+                panel.hover.set(
+                    Some(Action::Close),
+                    Instant::now() - std::time::Duration::from_secs(1),
+                );
+            }
+            if index == 1 {
+                panel.theme = theme::Theme::new(theme::Mode::Light);
+                panel.show_video_page();
+            }
+            panel.usage = cache_settings::Usage::new(Some(0), Some(5 * 1024 * 1024));
+            let old = SelectObject(mem, bitmap);
+            {
+                let canvas = draw::Canvas::new(mem, SCALE);
+                canvas.translate(frame::PAD, frame::PAD);
+                panel.paint(&canvas);
+            }
+            GdiFlush();
+            SelectObject(mem, old);
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (cx * cy) as usize);
+            frame::MAIN.composite(pixels, cx as usize, SCALE);
+            let mut image = null_mut();
+            assert_eq!(
+                GdipCreateBitmapFromScan0(cx, cy, cx * 4, PARGB, bits.cast(), &mut image),
+                0
+            );
+            let png = windows_sys::core::GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
+            assert_eq!(GdipSaveImageToFile(image.cast(), path, &png, null()), 0);
+            GdipDisposeImage(image.cast());
+        }
+        DeleteObject(bitmap);
+        DeleteDC(mem);
+        ReleaseDC(null_mut(), dc);
+        GdiplusShutdown(token);
+    }
+}
