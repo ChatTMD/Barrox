@@ -30,6 +30,7 @@ const CLOSE: Rect = [WIDTH - 48., 18., 30., 30.];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    Update,
     Clear,
     Change,
     Error,
@@ -171,6 +172,13 @@ impl Dialog {
     fn paint(&self, c: &Canvas) {
         let palette = &self.colors;
         let (symbol, accent, badge, action, button_icon) = match self.kind {
+            Kind::Update => (
+                Icon::Update,
+                palette.accent[0],
+                palette.tint[0],
+                "立即更新",
+                Icon::Update,
+            ),
             Kind::Clear => (
                 Icon::Clear,
                 palette.warning,
@@ -550,7 +558,7 @@ mod tests {
 
     #[test]
     fn confirm_requires_explicit_choice() {
-        for kind in [Kind::Clear, Kind::Change] {
+        for kind in [Kind::Clear, Kind::Change, Kind::Update] {
             let mut d = Dialog::new(Mode::Dark, kind, "确认", String::new(), None);
             d.key(VK_RETURN);
             assert_eq!(d.result, Some(false));
@@ -573,7 +581,7 @@ mod tests {
     #[test]
     fn click_regions_follow_dialog_height() {
         for path in [None, Some(Path::new("D:\\"))] {
-            for kind in [Kind::Clear, Kind::Change, Kind::Error] {
+            for kind in [Kind::Clear, Kind::Change, Kind::Update, Kind::Error] {
                 let d = Dialog::new(Mode::Dark, kind, "确认", String::new(), path);
                 for b in [Button::Accept, Button::Cancel, Button::Close] {
                     let [x, y, w, h] = d.rect(b);

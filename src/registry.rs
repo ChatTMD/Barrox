@@ -86,21 +86,18 @@ pub fn directory() -> io::Result<PathBuf> {
     }
     Ok(base)
 }
+pub const COMPONENTS: [&str; 8] = [
+    "barrox_shell.dll",
+    "barrox_media.dll",
+    "dav1d.dll",
+    "avcodec-63.dll",
+    "avformat-63.dll",
+    "avutil-61.dll",
+    "swscale-10.dll",
+    "swresample-7.dll",
+];
 pub fn ready() -> bool {
-    directory().is_ok_and(|dir| {
-        [
-            "barrox_shell.dll",
-            "barrox_media.dll",
-            "dav1d.dll",
-            "avcodec-63.dll",
-            "avformat-63.dll",
-            "avutil-61.dll",
-            "swscale-10.dll",
-            "swresample-7.dll",
-        ]
-        .iter()
-        .all(|s| dir.join(s).is_file())
-    })
+    directory().is_ok_and(|dir| COMPONENTS.iter().all(|s| dir.join(s).is_file()))
 }
 fn remove_empty(root: &RegKey, path: &str, tx: &Transaction) -> io::Result<()> {
     if let Some(k) = optional(root.open_subkey_transacted(path, tx))? {
@@ -168,6 +165,12 @@ fn update_slot(
         // Another program may have claimed the slot. Never overwrite it on removal.
         optional(backup.delete_value(ext))?;
     }
+    Ok(())
+}
+pub fn save_frame_percent(percent: u8) -> io::Result<()> {
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(crate::cache::VIDEO_KEY)?;
+    key.set_value(crate::cache::FRAME_PERCENT, &u32::from(percent.min(100)))?;
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) }
     Ok(())
 }
 pub fn apply(selected: &Selection) -> io::Result<()> {

@@ -79,6 +79,15 @@ unsafe fn ink_offset(
 }
 
 pub type Rect = [f32; 4];
+pub const PILL_INSET: f32 = 3.;
+pub const fn pill_content([x, y, w, h]: Rect) -> Rect {
+    [
+        x + PILL_INSET,
+        y + PILL_INSET,
+        w - 2. * PILL_INSET,
+        h - 2. * PILL_INSET,
+    ]
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum TextLayout {
     Left,

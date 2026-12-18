@@ -119,7 +119,7 @@ unsafe fn wic(stream: &IStream, limit: u32) -> Result<Pixels> {
 
 type Read = unsafe extern "C" fn(*const IStream, *mut c_void, i32) -> i32;
 type Seek = unsafe extern "C" fn(*const IStream, i64, i32) -> i64;
-type Render = unsafe extern "C" fn(*const IStream, Read, Seek, i32, *mut u8, *mut u32) -> i32;
+type Render = unsafe extern "C" fn(*const IStream, Read, Seek, i32, *mut u8, *mut u32, i32) -> i32;
 unsafe extern "C" fn read(s: *const IStream, buf: *mut c_void, n: i32) -> i32 {
     let mut got = 0;
     if n > 0 && (*s).Read(buf, n as u32, Some(&mut got)).is_ok() {
@@ -183,7 +183,7 @@ unsafe fn load() -> Result<Bridge> {
         None,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
     )?;
-    let Some(address) = GetProcAddress(dll, s!("render")) else {
+    let Some(address) = GetProcAddress(dll, s!("render_at")) else {
         let _ = FreeLibrary(dll);
         return Err(E_FAIL.into());
     };
@@ -333,7 +333,7 @@ unsafe fn jpeg_xl(s: &IStream, limit: u32) -> Result<Pixels> {
     }
     Ok(Pixels { w, h, bytes })
 }
-pub fn decode(s: &IStream, limit: u32) -> Result<Pixels> {
+pub fn decode(s: &IStream, limit: u32, percent: u8) -> Result<Pixels> {
     unsafe {
         s.Seek(0, STREAM_SEEK_SET, None)?;
         let mut head = [0u8; 64];
@@ -353,7 +353,7 @@ pub fn decode(s: &IStream, limit: u32) -> Result<Pixels> {
             return svg(s, limit);
         }
         if movie {
-            if let Ok(p) = media(s, limit) {
+            if let Ok(p) = media(s, limit, percent) {
                 return Ok(p);
             }
         }
@@ -373,10 +373,10 @@ pub fn decode(s: &IStream, limit: u32) -> Result<Pixels> {
         if bitmap.is_ok() || movie {
             return bitmap;
         }
-        media(s, limit)
+        media(s, limit, percent)
     }
 }
-fn media(s: &IStream, limit: u32) -> Result<Pixels> {
+fn media(s: &IStream, limit: u32, percent: u8) -> Result<Pixels> {
     unsafe {
         s.Seek(0, STREAM_SEEK_SET, None)?;
         let bridge = {
@@ -399,6 +399,7 @@ fn media(s: &IStream, limit: u32) -> Result<Pixels> {
             limit as i32,
             bytes.as_mut_ptr(),
             dims.as_mut_ptr(),
+            i32::from(percent),
         ) == 0
         {
             return Err(E_FAIL.into());

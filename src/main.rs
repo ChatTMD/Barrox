@@ -11,9 +11,11 @@ mod id;
 mod panel;
 mod registry;
 mod theme;
+mod update;
 
 use panel::{Action, Panel};
 use std::ptr::{null, null_mut};
+use std::result::Result::Ok;
 use std::time::Instant;
 use windows_sys::{
     w,
@@ -100,12 +102,75 @@ unsafe fn paint_surface(
 
 unsafe fn update_hover(hwnd: HWND, panel: &mut Panel, action: Option<Action>) {
     if panel.hover.set(action, Instant::now()) {
+        if action.is_some() {
+            TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            });
+        }
         SetTimer(hwnd, 1, 16, None);
         InvalidateRect(hwnd, null(), 0);
     }
 }
+// A page or update status change can move a button under a stationary pointer.
+unsafe fn refresh_hover(hwnd: HWND, ptr: *mut Panel) {
+    let mut point = POINT::default();
+    let action = if GetCursorPos(&mut point) != 0 && WindowFromPoint(point) == hwnd {
+        ScreenToClient(hwnd, &mut point);
+        let (x, y) = frame::local(point.x, point.y, GetDpiForWindow(hwnd));
+        (*ptr).hit(x, y)
+    } else {
+        None
+    };
+    update_hover(hwnd, &mut *ptr, action);
+}
+const UPDATE_TIMER: usize = 2;
+unsafe fn save_percent(hwnd: HWND, state: *mut Panel, percent: u8) {
+    if (*state).percent != percent {
+        match registry::save_frame_percent(percent) {
+            Ok(()) => (*state).percent = percent,
+            Err(e) => dialog::error(hwnd, (*state).mode(), "无法保存取帧位置", e.to_string()),
+        }
+    }
+    InvalidateRect(hwnd, null(), 0);
+}
+unsafe fn start_update(hwnd: HWND, panel: &mut Panel, manual: bool) {
+    if !panel.updater.busy() && SetTimer(hwnd, UPDATE_TIMER, 120, None) != 0 {
+        panel.updater.start(manual);
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
 unsafe fn trigger(hwnd: HWND, ptr: *mut Panel, action: Action) {
+    if (*ptr).updater.downloading && !matches!(action, Action::Minimize | Action::Close) {
+        return;
+    }
     match action {
+        Action::Update => {
+            if let Some(body) = (*ptr).updater.confirmation() {
+                if preview() {
+                    dialog::error(
+                        hwnd,
+                        (*ptr).mode(),
+                        "开发预览",
+                        "请在正式运行目录中进行更新".into(),
+                    );
+                    return;
+                }
+                if !dialog::confirm(
+                    hwnd,
+                    (*ptr).mode(),
+                    dialog::Kind::Update,
+                    "发现 Barrox 新版本",
+                    &body,
+                    None,
+                ) {
+                    return;
+                }
+            }
+            start_update(hwnd, &mut *ptr, true);
+        }
         Action::Minimize => {
             ShowWindow(hwnd, SW_MINIMIZE);
             return;
@@ -121,14 +186,14 @@ unsafe fn trigger(hwnd: HWND, ptr: *mut Panel, action: Action) {
             if actual != wanted {
                 dialog::error(
                     hwnd,
-                    (*ptr).theme.mode,
+                    (*ptr).mode(),
                     "无法更改应用图标显示",
                     "资源管理器未保存此次更改，请检查文件夹选项。".into(),
                 );
             }
         }
         Action::Theme(mode) => {
-            if mode != (*ptr).theme.mode {
+            if mode != (*ptr).mode() {
                 (*ptr).act(action);
                 if let Err(e) = mode.save() {
                     dialog::error(
@@ -142,27 +207,18 @@ unsafe fn trigger(hwnd: HWND, ptr: *mut Panel, action: Action) {
         }
         Action::CacheTool(tool) => {
             if let Some(page) = (*ptr).cache.clone() {
-                page.run(hwnd, tool, (*ptr).theme.mode);
+                page.run(hwnd, tool, (*ptr).mode());
                 (*ptr).update_cache(tool);
             }
         }
         _ => {
             (*ptr).act(action);
             if let Some(reason) = (*ptr).error.take() {
-                dialog::error(hwnd, (*ptr).theme.mode, "未能更新缩略图设置", reason);
+                dialog::error(hwnd, (*ptr).mode(), "未能更新缩略图设置", reason);
             }
         }
     }
-    // Pages, dialogs and wheel scrolling can change the action under a stationary pointer.
-    let mut point = POINT::default();
-    let action = if GetCursorPos(&mut point) != 0 && WindowFromPoint(point) == hwnd {
-        ScreenToClient(hwnd, &mut point);
-        let (x, y) = frame::local(point.x, point.y, GetDpiForWindow(hwnd));
-        (*ptr).hit(x, y)
-    } else {
-        None
-    };
-    (*ptr).hover.set(action, Instant::now());
+    refresh_hover(hwnd, ptr);
     if (*ptr).moving() {
         SetTimer(hwnd, 1, 16, None);
     }
@@ -239,6 +295,37 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             );
             InvalidateRect(hwnd, null(), 0);
         }
+        WM_TIMER if wp == UPDATE_TIMER => {
+            if GetLastActivePopup(hwnd) != hwnd || (*state).pressed.is_some() {
+                return 0;
+            }
+            let downloading = (*state).updater.downloading;
+            let previous = (*state).updater.label().to_owned();
+            let result = (*state).updater.poll();
+            if !(*state).updater.busy() {
+                KillTimer(hwnd, UPDATE_TIMER);
+                refresh_hover(hwnd, state);
+            }
+            if previous != (*state).updater.label() {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            match result {
+                Ok(true) => {
+                    DestroyWindow(hwnd);
+                }
+                Err(e) => dialog::error(
+                    hwnd,
+                    (*state).mode(),
+                    if downloading {
+                        "更新失败"
+                    } else {
+                        "检查更新失败"
+                    },
+                    e.to_string(),
+                ),
+                Ok(false) => {}
+            }
+        }
         WM_TIMER => {
             if !(*state).moving() {
                 KillTimer(hwnd, 1);
@@ -251,7 +338,17 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 (lp >> 16) as i16 as i32,
                 GetDpiForWindow(hwnd),
             );
-            let action = (*state).hit(x, y);
+            let action = if (*state).pressed == Some(Action::Frame) {
+                Some(Action::Frame)
+            } else {
+                (*state).hit(x, y)
+            };
+            if action == Some(Action::Frame)
+                && (msg == WM_LBUTTONDOWN || (*state).pressed == action)
+            {
+                (*state).drag_percent = Some(Panel::percent_at(x));
+                InvalidateRect(hwnd, null(), 0);
+            }
             update_hover(hwnd, &mut *state, action);
             SetCursor(LoadCursorW(
                 null_mut(),
@@ -261,42 +358,50 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     IDC_ARROW
                 },
             ));
-            if msg == WM_MOUSEMOVE {
-                TrackMouseEvent(&mut TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                });
-            } else if msg == WM_LBUTTONDOWN {
+            if msg == WM_LBUTTONDOWN {
                 (*state).pressed = action;
                 SetCapture(hwnd);
                 InvalidateRect(hwnd, null(), 0);
-            } else {
+            } else if msg == WM_LBUTTONUP {
                 let pressed = (*state).pressed.take();
                 ReleaseCapture();
-                if let Some(a) = pressed.filter(|_| action == pressed) {
+                if pressed == Some(Action::Frame) {
+                    save_percent(hwnd, state, Panel::percent_at(x));
+                } else if let Some(a) = pressed.filter(|_| action == pressed) {
                     trigger(hwnd, state, a);
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
         }
         WM_CAPTURECHANGED => {
+            (*state).drag_percent = None;
             (*state).pressed = None;
             InvalidateRect(hwnd, null(), 0);
         }
         0x02a3 => {
             update_hover(hwnd, &mut *state, None);
         } // WM_MOUSELEAVE
-        WM_MOUSEWHEEL => trigger(
-            hwnd,
-            state,
-            if (wp >> 16) as i16 > 0 {
-                Action::Prev
+        WM_MOUSEWHEEL => {
+            if (*state).pressed.is_some() {
+                return 0;
+            }
+            let mut point = POINT {
+                x: lp as i16 as i32,
+                y: (lp >> 16) as i16 as i32,
+            };
+            ScreenToClient(hwnd, &mut point);
+            let (x, y) = frame::local(point.x, point.y, GetDpiForWindow(hwnd));
+            let up = (wp >> 16) as i16 > 0;
+            if (*state).hit(x, y) == Some(Action::Frame) {
+                let value = (*state)
+                    .percent
+                    .saturating_add_signed(if up { 1 } else { -1 })
+                    .min(100);
+                save_percent(hwnd, state, value);
             } else {
-                Action::Next
-            },
-        ),
+                trigger(hwnd, state, if up { Action::Prev } else { Action::Next });
+            }
+        }
         WM_KEYDOWN => match wp as u16 {
             VK_ESCAPE if (*state).cache.is_some() => {
                 trigger(hwnd, state, Action::CacheTool(cache_settings::Tool::Back))
@@ -321,17 +426,29 @@ unsafe fn start_graphics() -> usize {
     GdiplusStartup(&mut token, &input, null_mut());
     token
 }
+fn preview() -> bool {
+    std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--preview"))
+}
 fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(null());
         let title = w!("Barrox");
-        let name =
-            if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--preview")) {
-                w!("barrox.ThumbnailSettings.Preview")
-            } else {
-                w!("barrox.ThumbnailSettings")
-            };
+        let name = if preview() {
+            w!("barrox.ThumbnailSettings.Preview")
+        } else {
+            w!("barrox.ThumbnailSettings")
+        };
+        let updated =
+            std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--updated"));
+        if updated {
+            for _ in 0..100 {
+                if FindWindowW(name, null()).is_null() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         let other = FindWindowW(name, null());
         if !other.is_null() {
             ShowWindow(other, SW_RESTORE);
@@ -370,6 +487,12 @@ fn main() {
             ShowWindow(hwnd, SW_SHOW);
             InvalidateRect(hwnd, null(), 0);
             UpdateWindow(hwnd);
+            if !preview() {
+                if let Ok(dir) = registry::directory() {
+                    update::cleanup(&dir);
+                }
+            }
+            start_update(hwnd, &mut state, false);
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
@@ -378,7 +501,7 @@ fn main() {
         } else {
             dialog::error(
                 null_mut(),
-                state.theme.mode,
+                state.mode(),
                 "无法打开设置窗口",
                 std::io::Error::last_os_error().to_string(),
             );
@@ -459,7 +582,7 @@ fn render_settings() {
                 );
             }
             if index == 1 {
-                panel.theme = theme::Theme::new(theme::Mode::Light);
+                panel.restore_theme(theme::Mode::Light);
                 panel.show_video_page();
             }
             panel.usage = cache_settings::Usage::new(Some(0), Some(5 * 1024 * 1024));

@@ -69,6 +69,13 @@ impl<A: Copy + Eq> Hover<A> {
             .find(|(a, _)| *a == action)
             .map_or(0., |(_, f)| f.value(now))
     }
+    pub fn active_value(&self, action: A, now: Instant) -> f32 {
+        if self.target == Some(action) {
+            self.value(action, now)
+        } else {
+            0.
+        }
+    }
     pub fn running(&self, now: Instant) -> bool {
         self.fades.iter().any(|(_, f)| f.running(now))
     }
@@ -78,6 +85,20 @@ impl<A: Copy + Eq> Hover<A> {
 mod tests {
     use super::*;
     use crate::panel::Action;
+    #[test]
+    fn active_feedback_disappears_on_exit_even_while_fading() {
+        for next in [None, Some(Action::Minimize)] {
+            let mut h = Hover::default();
+            let start = Instant::now();
+            assert_eq!(h.active_value(Action::Update, start), 0.);
+            h.set(Some(Action::Update), start);
+            let end = start + DURATION;
+            assert_eq!(h.active_value(Action::Update, end), 1.);
+            h.set(next, end);
+            assert_eq!(h.active_value(Action::Update, end), 0.);
+            assert_eq!(h.value(Action::Update, end), 1.);
+        }
+    }
     #[test]
     fn interrupted_hover_reverses_without_a_jump() {
         let mut h = Hover::default();

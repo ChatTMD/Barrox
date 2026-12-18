@@ -2,7 +2,7 @@ use crate::{
     cache,
     pixels::{self, Pixels},
 };
-use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use flate2::{write::ZlibEncoder, Compression, Decompress, FlushDecompress, Status};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -13,7 +13,7 @@ use windows::{core::Result, Win32::System::Com::*};
 
 // Seekable shell streams need not expose a filename. Bound the cost for long
 // videos by sampling the beginning, middle and end instead of reading the movie.
-unsafe fn fingerprint(stream: &IStream, limit: u32) -> Option<[u8; 32]> {
+unsafe fn fingerprint(stream: &IStream, limit: u32, percent: u8) -> Option<[u8; 32]> {
     let mut stat = STATSTG::default();
     stream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
     let size = stat.cbSize;
@@ -22,6 +22,9 @@ unsafe fn fingerprint(stream: &IStream, limit: u32) -> Option<[u8; 32]> {
     }
     let mut hash = Sha256::new();
     hash.update(cache::MAGIC);
+    if percent != 0 {
+        hash.update([percent]);
+    }
     hash.update(limit.to_le_bytes());
     hash.update(size.to_le_bytes());
     hash.update(stat.mtime.dwLowDateTime.to_le_bytes());
@@ -50,11 +53,12 @@ fn slot(dir: &Path, key: &[u8; 32]) -> PathBuf {
     dir.join(format!("thumb-{n:03}.brx"))
 }
 fn read(file: &Path, key: &[u8; 32], limit: u32) -> Option<Pixels> {
-    if !cache::owned(file) {
+    // This header also verifies the ownership signature. Avoid opening the slot twice.
+    let (mut reader, size) = cache::open_slot(file)?;
+    let mut header = [0u8; 48];
+    if size <= header.len() as u64 || size > 1052672 {
         return None;
     }
-    let mut reader = File::open(file).ok()?.take(1052672);
-    let mut header = [0u8; 48];
     reader.read_exact(&mut header).ok()?;
     if &header[..8] != cache::MAGIC || &header[8..40] != key {
         return None;
@@ -65,45 +69,55 @@ fn read(file: &Path, key: &[u8; 32], limit: u32) -> Option<Pixels> {
         return None;
     }
     let len = (w * h * 4) as usize;
-    let mut bytes = Vec::with_capacity(len);
-    ZlibDecoder::new(reader)
-        .take(len as u64 + 1)
-        .read_to_end(&mut bytes)
+    let mut compressed = vec![0; size as usize - header.len()];
+    reader.read_exact(&mut compressed).ok()?;
+    let mut bytes = vec![0; len];
+    let mut decoder = Decompress::new(true);
+    let status = decoder
+        .decompress(&compressed, &mut bytes, FlushDecompress::Finish)
         .ok()?;
-    (bytes.len() == len).then_some(Pixels { w, h, bytes })
+    (status == Status::StreamEnd && decoder.total_out() == len as u64).then_some(Pixels {
+        w,
+        h,
+        bytes,
+    })
 }
 fn write(file: &Path, key: &[u8; 32], p: &Pixels) -> io::Result<()> {
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    // Assemble the complete record before publishing the slot with one write.
+    let mut record = Vec::with_capacity(48 + p.bytes.len() / 4);
+    record.extend_from_slice(cache::MAGIC);
+    record.extend_from_slice(key);
+    record.extend_from_slice(&p.w.to_le_bytes());
+    record.extend_from_slice(&p.h.to_le_bytes());
+    let mut enc = ZlibEncoder::new(record, Compression::fast());
     enc.write_all(&p.bytes)?;
-    let compressed = enc.finish()?;
+    let record = enc.finish()?;
     // Never truncate, follow or replace a foreign file in a hash slot.
     if cache::owned(file) {
         fs::remove_file(file)?;
     }
-    let mut f = File::create_new(file)?;
-    f.write_all(cache::MAGIC)?;
-    f.write_all(key)?;
-    f.write_all(&p.w.to_le_bytes())?;
-    f.write_all(&p.h.to_le_bytes())?;
-    f.write_all(&compressed)
+    File::create_new(file)?.write_all(&record)
 }
 pub fn decode(stream: &IStream, limit: u32) -> Result<Pixels> {
+    let percent = cache::frame_percent();
+    let decode = |s: &IStream, size| pixels::decode(s, size, percent);
     if limit > 512 {
-        return pixels::decode(stream, limit);
+        return decode(stream, limit);
     }
     let (dir, enabled) = cache::configured();
     let Some(dir) = dir.filter(|d| enabled && cache::valid(d)) else {
-        return pixels::decode(stream, limit);
+        return decode(stream, limit);
     };
-    cached(stream, limit, &dir, pixels::decode)
+    cached(stream, limit, percent, &dir, decode)
 }
 fn cached(
     stream: &IStream,
     limit: u32,
+    percent: u8,
     dir: &Path,
     decode: impl FnOnce(&IStream, u32) -> Result<Pixels>,
 ) -> Result<Pixels> {
-    let Some(key) = (unsafe { fingerprint(stream, limit) }) else {
+    let Some(key) = (unsafe { fingerprint(stream, limit, percent) }) else {
         return decode(stream, limit);
     };
     let file = slot(dir, &key);
@@ -120,11 +134,37 @@ mod tests {
     use super::*;
     use windows::Win32::UI::Shell::SHCreateMemStream;
     #[test]
+    fn complete_zlib_stream_and_exact_pixel_count_are_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [7; 32];
+        let file = slot(dir.path(), &key);
+        let mut pixels = Pixels {
+            w: 512,
+            h: 512,
+            bytes: vec![17; 512 * 512 * 4],
+        };
+        write(&file, &key, &pixels).unwrap();
+        assert_eq!(read(&file, &key, 512).unwrap().bytes, pixels.bytes);
+        let mut data = fs::read(&file).unwrap();
+        data.pop();
+        fs::write(&file, data).unwrap();
+        assert!(read(&file, &key, 512).is_none());
+        pixels.h = 511;
+        write(&file, &key, &pixels).unwrap();
+        assert!(read(&file, &key, 512).is_none());
+        pixels.h = 512;
+        pixels.bytes.pop();
+        write(&file, &key, &pixels).unwrap();
+        assert!(read(&file, &key, 512).is_none());
+    }
+
+    #[test]
     fn hit_invalidation_and_fallback() {
         let folder = std::env::temp_dir().join(format!("barrox-probe-{}", std::process::id()));
         fs::create_dir(&folder).unwrap();
         let stream = unsafe { SHCreateMemStream(Some(b"version-A")).unwrap() };
-        let key = unsafe { fingerprint(&stream, 128).unwrap() };
+        let key = unsafe { fingerprint(&stream, 128, 0).unwrap() };
+        assert_ne!(key, unsafe { fingerprint(&stream, 128, 50).unwrap() });
         let file = slot(&folder, &key);
         let generate = |_: &IStream, _| {
             Ok(Pixels {
@@ -133,20 +173,20 @@ mod tests {
                 bytes: vec![1, 2, 3, 255],
             })
         };
-        cached(&stream, 128, &folder, generate).unwrap();
-        let p = cached(&stream, 128, &folder, |_, _| {
+        cached(&stream, 128, 0, &folder, generate).unwrap();
+        let p = cached(&stream, 128, 0, &folder, |_, _| {
             panic!("unexpected cache miss")
         })
         .unwrap();
         assert_eq!(p.bytes, [1, 2, 3, 255]);
-        assert_ne!(key, unsafe { fingerprint(&stream, 256).unwrap() });
+        assert_ne!(key, unsafe { fingerprint(&stream, 256, 0).unwrap() });
         let changed = unsafe { SHCreateMemStream(Some(b"version-B")).unwrap() };
-        assert_ne!(key, unsafe { fingerprint(&changed, 128).unwrap() });
+        assert_ne!(key, unsafe { fingerprint(&changed, 128, 0).unwrap() });
         fs::write(&file, cache::MAGIC).unwrap();
-        cached(&stream, 128, &folder, generate).unwrap();
+        cached(&stream, 128, 0, &folder, generate).unwrap();
         assert!(read(&file, &key, 128).is_some());
         fs::write(&file, b"unrelated").unwrap();
-        cached(&stream, 128, &folder, generate).unwrap();
+        cached(&stream, 128, 0, &folder, generate).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"unrelated");
         fs::remove_file(file).unwrap();
         fs::remove_dir(folder).unwrap();

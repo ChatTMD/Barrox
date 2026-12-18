@@ -1,9 +1,6 @@
-use crate::hover::Fade;
-use std::time::{Duration, Instant};
 use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
 const KEY: &str = r"Software\barrox\Appearance";
-const TRANSITION: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -36,45 +33,6 @@ impl Mode {
     }
 }
 
-pub struct Theme {
-    pub mode: Mode,
-    fade: Fade,
-}
-
-impl Theme {
-    pub fn new(mode: Mode) -> Self {
-        let t = mode.position();
-        Self {
-            mode,
-            fade: Fade::new(t, t, Instant::now(), Duration::ZERO),
-        }
-    }
-
-    pub fn select(&mut self, mode: Mode, now: Instant) {
-        if mode == self.mode {
-            return;
-        }
-        let from = self.fade.value(now);
-        let to = mode.position();
-        self.mode = mode;
-        self.fade = Fade::new(
-            from,
-            to,
-            now,
-            TRANSITION.mul_f64(f64::from((to - from).abs())),
-        );
-    }
-
-    pub fn running(&self, now: Instant) -> bool {
-        self.fade.running(now)
-    }
-
-    pub fn position(&self, now: Instant) -> f32 {
-        self.fade.value(now)
-    }
-}
-
-// One progress sample drives the thumb and all colors in the same frame.
 pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     if t <= 0. {
         return a;
@@ -144,24 +102,6 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn restores_immediately_and_reverses_without_jumping() {
-        for (first, other) in [(Mode::Dark, Mode::Light), (Mode::Light, Mode::Dark)] {
-            let mut theme = Theme::new(first);
-            let start = Instant::now();
-            assert_eq!(theme.position(start), first.position());
-            assert!(!theme.running(start));
-            theme.select(other, start);
-            let mid = start + TRANSITION / 2;
-            assert_eq!(theme.position(mid), 0.5);
-            theme.select(first, mid);
-            assert_eq!(theme.position(mid), 0.5);
-            theme.select(first, mid + TRANSITION / 4);
-            assert_eq!(theme.position(start + TRANSITION), first.position());
-            assert!(!theme.running(start + TRANSITION));
-        }
-    }
 
     #[test]
     fn palette_interpolates_channels_without_changing_alpha() {
