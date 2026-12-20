@@ -92,7 +92,6 @@ pub const fn pill_content([x, y, w, h]: Rect) -> Rect {
 enum TextLayout {
     Left,
     Center,
-    Right,
     Paragraph,
     Path,
 }
@@ -173,11 +172,39 @@ impl Canvas {
         GdipClosePathFigure(path);
         path
     }
+    // One silhouette keeps the selected tab joined to the panel at fractional DPI.
+    pub fn tab_panel(&self, [x, y, w, h]: Rect, [tx, ty, tw, _]: Rect, r: f32, color: u32) {
+        unsafe {
+            let mut path = null_mut();
+            GdipCreatePath(FillModeWinding, &mut path);
+            let arc = |cx: f32, cy: f32, angle: f32, sweep: f32| {
+                GdipAddPathArc(path, cx - r, cy - r, 2. * r, 2. * r, angle, sweep);
+            };
+            if tx > x {
+                arc(x + r, y + r, 180., 90.);
+                arc(tx - r, y - r, 90., -90.);
+            }
+            arc(tx + r, ty + r, 180., 90.);
+            arc(tx + tw - r, ty + r, 270., 90.);
+            if tx + tw < x + w {
+                arc(tx + tw + r, y - r, 180., -90.);
+                arc(x + w - r, y + r, 270., 90.);
+            }
+            arc(x + w - r, y + h - r, 0., 90.);
+            arc(x + r, y + h - r, 90., 90.);
+            GdipClosePathFigure(path);
+            self.fill_path(path, color);
+        }
+    }
     pub fn box_at(&self, rect: Rect, r: f32, color: u32) {
+        unsafe {
+            self.fill_path(Self::rounded_path(rect, r), color);
+        }
+    }
+    unsafe fn fill_path(&self, path: *mut GpPath, color: u32) {
         unsafe {
             let mut brush = null_mut();
             GdipCreateSolidFill(color, &mut brush);
-            let path = Self::rounded_path(rect, r);
             GdipFillPath(self.0, brush.cast(), path);
             GdipDeletePath(path);
             GdipDeleteBrush(brush.cast());
@@ -216,9 +243,6 @@ impl Canvas {
             GdipDeletePen(pen);
         }
     }
-    pub fn right_text(&self, rect: Rect, text: &str, color: u32) {
-        self.draw_text(rect, text, 13., color, false, TextLayout::Right);
-    }
     pub fn path_text(&self, rect: Rect, text: &str, color: u32) {
         self.draw_text(rect, text, 13., color, false, TextLayout::Path);
     }
@@ -250,7 +274,6 @@ impl Canvas {
     ) {
         let align = match layout {
             TextLayout::Center => StringAlignmentCenter,
-            TextLayout::Right => StringAlignmentFar,
             _ => StringAlignmentNear,
         };
         let multiline = matches!(layout, TextLayout::Paragraph);

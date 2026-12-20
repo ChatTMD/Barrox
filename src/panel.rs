@@ -1,9 +1,9 @@
 mod segmented;
 use crate::{
-    cache_settings::{Monitor, Page as CachePage, Tool, Usage},
+    cache_settings::{Monitor, Page as CachePage, Tool},
     checkbox::Checkbox,
-    draw::{pill_content, Canvas, Rect, PILL_INSET},
-    hover::Hover,
+    draw::{Canvas, Rect, PILL_INSET},
+    hover::{Fade, Hover},
     icons::Icon,
     registry::{self, Selection, GROUPS},
     theme::{self, Mode, Palette},
@@ -11,7 +11,7 @@ use crate::{
 use segmented::SegmentedControl;
 #[cfg(test)]
 use segmented::{indicator, segment};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MARGIN: f32 = 10.;
 const ICON_SIDE: f32 = 20.;
@@ -40,35 +40,38 @@ fn window_button(index: usize) -> Rect {
 const PAGE: usize = 24;
 pub const WIDTH: i32 = 640;
 
-const GAP: f32 = 16.;
+const GAP: f32 = 10.;
 const PAD: f32 = 16.;
 const INNER: f32 = WIDTH as f32 - 2. * MARGIN;
-const CARD_GAP: f32 = 10.;
-const CARD_W: f32 = (INNER - 2. * CARD_GAP) / 3.;
-const CARD_H: f32 = 68.;
+const CARD_W: f32 = (INNER - 2. * GAP) / 3.;
+const CARD_H: f32 = 64.;
+const TAB_MARK_H: f32 = 4.;
+const TAB_MARK_Y: f32 = CARD_H - TAB_MARK_H;
+const TAB_TEXT_TOP: f32 = (TAB_MARK_Y - 48.) * 0.5;
 const GROUP_RADIUS: f32 = 14.;
 const PANEL_TOP: f32 = CARD_H + GAP;
 const LEFT: f32 = MARGIN + PAD;
 const RIGHT: f32 = WIDTH as f32 - LEFT;
-const MEDIA_ICONS: [Icon; 2] = [Icon::Photo, Icon::Video];
-const TABS: Rect = [LEFT, PANEL_TOP + PAD, 216., 36.];
+const NAV: [Action; 3] = [Action::Tab(0), Action::Tab(1), Action::Cache];
+const TOOLBAR: f32 = PANEL_TOP + PAD / 2.;
+const SELECT_ALL: Rect = [LEFT, TOOLBAR, 68., ACTION_H];
+const FILMSTRIP: Rect = [LEFT + SELECT_ALL[2] + GAP, TOOLBAR, 96., ACTION_H];
 const PAGER_WIDTH: f32 = 80.;
-const PAGER: Rect = [RIGHT - PAGER_WIDTH, TABS[1], PAGER_WIDTH, TABS[3]];
-const PAGE_LABEL: Rect = [PAGER[0] - 8. - 48., TABS[1], 48., TABS[3]];
-const FRAME_LEFT: f32 = TABS[0] + TABS[2] + GAP;
+const PAGER: Rect = [RIGHT - PAGER_WIDTH, TOOLBAR, PAGER_WIDTH, ACTION_H];
+const PAGE_LABEL: Rect = [PAGER[0] - 8. - 48., TOOLBAR, 48., ACTION_H];
+const FRAME_LEFT: f32 = FILMSTRIP[0] + FILMSTRIP[2] + GAP;
 const FRAME_START: f32 = FRAME_LEFT + 48.;
 const FRAME_END: f32 = PAGE_LABEL[0] - GAP - 48.;
 const FRAME_TRACK: Rect = [
     FRAME_START - 8.,
-    TABS[1],
+    TOOLBAR,
     FRAME_END - FRAME_START + 16.,
-    TABS[3],
+    ACTION_H,
 ];
-const GRID_TOP: f32 = TABS[1] + TABS[3] + GAP;
-const CHIP_GAP: f32 = 8.;
-const CHIP_W: f32 = (RIGHT - LEFT - 5. * CHIP_GAP) / 6.;
-const CHIP_H: f32 = 32.;
-const PANEL_BOTTOM: f32 = GRID_TOP + 4. * CHIP_H + 3. * CHIP_GAP + PAD;
+const GRID_TOP: f32 = TOOLBAR + ACTION_H + GAP;
+const CHIP_W: f32 = (RIGHT - LEFT - 5. * GAP) / 6.;
+const CHIP_H: f32 = 38.;
+const PANEL_BOTTOM: f32 = GRID_TOP + 4. * CHIP_H + 3. * GAP + PAD;
 const FOOTER: f32 = PANEL_BOTTOM + GAP;
 const ACTION_H: f32 = 36.;
 const fn footer_button(width: f32, right: bool) -> Rect {
@@ -88,7 +91,7 @@ const APP_ICONS: Rect = [
     THEMES[2],
     ACTION_H,
 ];
-const CACHE: Rect = group(2);
+
 pub const HEIGHT: i32 = (CAPTION + FOOTER + ACTION_H + MARGIN) as i32;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -97,7 +100,8 @@ pub enum Action {
     Update,
     Minimize,
     Close,
-    Group(usize),
+    SelectAll,
+    Filmstrip,
     Tab(usize),
     Prev,
     Next,
@@ -129,18 +133,12 @@ impl Motion {
             duration,
         }
     }
-    fn set(&mut self, v: f32) {
-        self.set_at(v, Instant::now());
-    }
     fn set_at(&mut self, v: f32, now: Instant) {
         if v != self.to {
             self.from = self.value_at(now);
             self.to = v;
             self.since = now;
         }
-    }
-    fn value(&self) -> f32 {
-        self.value_at(Instant::now())
     }
     fn value_at(&self, now: Instant) -> f32 {
         self.sample(now.saturating_duration_since(self.since).as_secs_f32() / self.duration)
@@ -168,27 +166,66 @@ impl Motion {
             && now.saturating_duration_since(self.since).as_secs_f32() < self.duration
     }
 }
+// Barycentric weights keep the marker, tab colors and connecting curves in
+// sync, including when a click interrupts a jump across the middle tab.
+struct TabSlide {
+    from: [f32; 3],
+    target: usize,
+    progress: Fade,
+}
+impl TabSlide {
+    fn settled(target: usize) -> Self {
+        Self {
+            from: [0.; 3],
+            target,
+            progress: Fade::new(1., 1., Instant::now(), Duration::ZERO),
+        }
+    }
+    fn weights(&self, now: Instant) -> [f32; 3] {
+        let t = self.progress.value(now);
+        let mut weights = self.from.map(|v| v * (1. - t));
+        weights[self.target] += t;
+        weights
+    }
+    fn select(&mut self, target: usize, now: Instant) {
+        if target == self.target {
+            return;
+        }
+        self.from = self.weights(now);
+        self.target = target;
+        let distance = (Self::position(self.from) - target as f32).abs();
+        let duration = Duration::from_millis(180 + (60. * distance) as u64);
+        self.progress = Fade::new(0., 1., now, duration);
+    }
+    fn position(weights: [f32; 3]) -> f32 {
+        weights[1] + 2. * weights[2]
+    }
+}
+
 pub struct Panel {
     pub percent: u8,
     pub drag_percent: Option<u8>,
     pub updater: crate::update::Updater,
     pub cache: Option<CachePage>,
-    pub usage: Usage,
+    pub usage: String,
     pub monitor: Option<Monitor>,
     total_formats: usize,
     themes: SegmentedControl<Mode>,
-    cache_motion: Motion,
     pub app_icons: Checkbox,
+    refresh_provider: bool,
     saved: Selection,
     selected: Selection,
-    formats: SegmentedControl<usize>,
-    page: usize,
+    tabs: TabSlide,
+    media: usize,
+    page: [usize; 2],
+    select_all: Checkbox,
+    pub filmstrip: Checkbox,
     pub hover: Hover<Action>,
     pub pressed: Option<Action>,
     pub error: Option<String>,
 }
 const fn group(i: usize) -> Rect {
-    [MARGIN + (CARD_W + CARD_GAP) * i as f32, 0., CARD_W, CARD_H]
+    [MARGIN + (CARD_W + GAP) * i as f32, 0., CARD_W, CARD_H]
 }
 // The moving pill widens symmetrically at mid-travel. Drive its width
 // from position so reversing mid-animation preserves both edges.
@@ -201,18 +238,10 @@ fn moving_pill([x, y, width, height]: Rect, rest_width: f32, progress: f32, stre
     let right = (x + rest_width + travel * t + extra * 0.5).min(x + width);
     [left, y, right - left, height]
 }
-fn switch_geometry(button: Rect, progress: f32) -> (Rect, Rect) {
-    const TRACK_W: f32 = 47.;
-    const TRACK_H: f32 = 26.;
-    let inset = (button[3] - TRACK_H) * 0.5;
-    let track = [button[0] + inset, button[1] + inset, TRACK_W, TRACK_H];
-    let inner = pill_content(track);
-    (track, moving_pill(inner, inner[3], progress, 9.))
-}
 fn chip(i: usize) -> Rect {
     [
-        LEFT + (CHIP_W + CHIP_GAP) * (i % 6) as f32,
-        GRID_TOP + (CHIP_H + CHIP_GAP) * (i / 6) as f32,
+        LEFT + (CHIP_W + GAP) * (i % 6) as f32,
+        GRID_TOP + (CHIP_H + GAP) * (i / 6) as f32,
         CHIP_W,
         CHIP_H,
     ]
@@ -220,9 +249,11 @@ fn chip(i: usize) -> Rect {
 impl Panel {
     pub fn new() -> Self {
         Self {
-            percent: crate::cache::frame_percent(),
+            refresh_provider: registry::preview_needs_apply(),
+            percent: crate::video_settings::frame_percent(),
             themes: segmented::themes(Mode::load()),
             app_icons: Checkbox::new(registry::app_icons_visible()),
+            filmstrip: Checkbox::new(registry::filmstrip()),
             ..Self::from_saved(registry::current())
         }
     }
@@ -237,16 +268,19 @@ impl Panel {
             drag_percent: None,
             updater: Default::default(),
             cache: None,
-            usage: Usage::default(),
+            usage: "…".into(),
             monitor: None,
             total_formats: registry::formats().count(),
             themes: segmented::themes(Mode::Dark),
-            cache_motion: Motion::new(0., 0.42),
             app_icons: Checkbox::new(false),
+            refresh_provider: false,
             saved,
+            select_all: Checkbox::new(Self::all_selected(&selected, 0)),
+            filmstrip: Checkbox::new(true),
             selected,
-            formats: segmented::formats(0),
-            page: 0,
+            tabs: TabSlide::settled(0),
+            media: 0,
+            page: [0; 2],
             hover: Hover::default(),
             pressed: None,
             error: None,
@@ -255,7 +289,9 @@ impl Panel {
     fn save_mode(&self) -> SaveMode {
         if self.saved.is_empty() && self.selected.is_empty() {
             SaveMode::Disabled
-        } else if self.selected.is_empty() || self.selected == self.saved {
+        } else if self.selected.is_empty()
+            || (self.selected == self.saved && !self.refresh_provider)
+        {
             SaveMode::Cancel
         } else {
             SaveMode::Apply
@@ -275,24 +311,24 @@ impl Panel {
             Ok(actual) => {
                 self.error = (actual != *target)
                     .then(|| "实际启用的格式与所选格式不一致，请检查文件关联后重试。".to_owned());
+                if self.error.is_none() {
+                    self.refresh_provider = false;
+                }
                 self.saved = actual;
             }
             Err(e) => self.error = Some(e.to_string()),
         }
     }
-    fn on(sel: &Selection, i: usize) -> bool {
-        GROUPS[i].split_whitespace().any(|e| sel.contains(e))
+    fn all_selected(sel: &Selection, i: usize) -> bool {
+        GROUPS[i].split_whitespace().all(|e| sel.contains(e))
     }
     fn pages(&self) -> usize {
-        GROUPS[self.formats.selected()]
-            .split_whitespace()
-            .count()
-            .div_ceil(PAGE)
+        GROUPS[self.media].split_whitespace().count().div_ceil(PAGE)
     }
     fn visible(&self) -> impl Iterator<Item = &'static str> {
-        GROUPS[self.formats.selected()]
+        GROUPS[self.media]
             .split_whitespace()
-            .skip(self.page * PAGE)
+            .skip(self.page[self.media] * PAGE)
             .take(PAGE)
     }
     pub fn percent_at(x: f32) -> u8 {
@@ -319,10 +355,12 @@ impl Panel {
         }
         let y = y - CAPTION;
         let inside = |[l, t, w, h]: Rect| x >= l && x < l + w && y >= t && y < t + h;
-        if self.cache.is_some() {
-            if inside(CACHE_TOGGLE) {
-                return Some(Action::CacheTool(Tool::Toggle));
+        for (i, action) in NAV.into_iter().enumerate() {
+            if inside(group(i)) {
+                return Some(action);
             }
+        }
+        if self.cache.is_some() {
             return CACHE_BUTTONS
                 .into_iter()
                 .find(|(r, _, _)| inside(*r))
@@ -331,19 +369,19 @@ impl Panel {
         if inside(APP_ICONS) {
             return Some(Action::AppIcons);
         }
-        if let Some(action) = self.formats.hit(x, y).or_else(|| self.themes.hit(x, y)) {
+        if let Some(action) = self.themes.hit(x, y) {
             return Some(action);
         }
-        for i in 0..2 {
-            if inside(group(i)) {
-                return Some(Action::Group(i));
+        if inside(SELECT_ALL) {
+            return Some(Action::SelectAll);
+        }
+        if self.media == 1 {
+            if inside(FILMSTRIP) {
+                return Some(Action::Filmstrip);
             }
-        }
-        if inside(CACHE) {
-            return Some(Action::Cache);
-        }
-        if self.formats.selected() == 1 && inside(FRAME_TRACK) {
-            return Some(Action::Frame);
+            if inside(FRAME_TRACK) {
+                return Some(Action::Frame);
+            }
         }
         if inside(PAGER) {
             let [left, top, width, height] = PAGER;
@@ -371,35 +409,48 @@ impl Panel {
     pub fn mode(&self) -> Mode {
         self.themes.selected()
     }
-    #[cfg(test)]
-    pub fn show_video_page(&mut self) {
-        self.formats = segmented::formats(1);
-        self.page = 0;
+    pub fn media_tab(&self) -> Action {
+        Action::Tab(self.media)
     }
     #[cfg(test)]
     pub fn restore_theme(&mut self, mode: Mode) {
         self.themes = segmented::themes(mode);
     }
+    #[cfg(test)]
+    pub fn settle_tabs(&mut self) {
+        self.tabs = TabSlide::settled(self.tabs.target);
+    }
     pub fn moving(&self) -> bool {
         let now = Instant::now();
-        self.themes.running(now)
+        self.tabs.progress.running(now)
+            || self.themes.running(now)
             || self.hover.running(now)
             || self.app_icons.running(now)
-            || self.cache_motion.running_at(now)
-            || self.formats.running(now)
+            || self.select_all.running(now)
+            || self.filmstrip.running(now)
     }
     pub fn act(&mut self, a: Action) {
-        if self.cache.is_some() {
-            return;
-        }
         match a {
+            Action::Tab(i) => {
+                self.tabs.select(i, Instant::now());
+                self.cache = None;
+                if self.media != i {
+                    self.media = i;
+                    self.select_all = Checkbox::new(Self::all_selected(&self.selected, i));
+                }
+            }
+            _ if self.cache.is_some() => (),
             Action::Frame
+            | Action::Filmstrip
             | Action::Update
             | Action::Minimize
             | Action::Close
             | Action::AppIcons
             | Action::CacheTool(_) => (),
-            Action::Cache => self.load_cache(),
+            Action::Cache => {
+                self.tabs.select(2, Instant::now());
+                self.load_cache();
+            }
             Action::Save => self.commit(|formats| {
                 registry::apply(formats)?;
                 Ok(registry::current())
@@ -409,24 +460,30 @@ impl Panel {
                 if !self.selected.remove(e) {
                     self.selected.insert(e);
                 }
+                self.sync_all();
             }
-            Action::Tab(i) => {
-                self.formats.select(i, Instant::now());
-                self.page = 0;
-            }
-            Action::Group(i) => {
-                let on = Self::on(&self.selected, i);
-                for e in GROUPS[i].split_whitespace() {
-                    if on {
+            Action::SelectAll => {
+                let clear = Self::all_selected(&self.selected, self.media);
+                for e in GROUPS[self.media].split_whitespace() {
+                    if clear {
                         self.selected.remove(e);
                     } else {
                         self.selected.insert(e);
                     }
                 }
+                self.sync_all();
             }
-            Action::Next => self.page = (self.page + 1) % self.pages(),
-            Action::Prev => self.page = (self.page + self.pages() - 1) % self.pages(),
+            Action::Next => self.page[self.media] = (self.page[self.media] + 1) % self.pages(),
+            Action::Prev => {
+                self.page[self.media] = (self.page[self.media] + self.pages() - 1) % self.pages()
+            }
         }
+    }
+    fn sync_all(&mut self) {
+        self.select_all.set_checked(
+            Self::all_selected(&self.selected, self.media),
+            Instant::now(),
+        );
     }
     fn feedback(&self, c: &Canvas, palette: &Palette, r: Rect, a: Action) {
         let now = Instant::now();
@@ -440,14 +497,11 @@ impl Panel {
         let (rgb, opacity) = match a {
             Action::Close => (0x00c42b35, 255.),
             Action::Minimize => (palette.hover_rgb, 34.),
-            Action::CacheTool(Tool::Back | Tool::Pick) => (palette.tint[0] & 0x00ffffff, 255.),
-            Action::Group(_) | Action::Cache | Action::CacheTool(Tool::Toggle) => {
-                (palette.hover_rgb, 13.)
-            }
+            Action::Tab(_) | Action::Cache => (palette.hover_rgb, 13.),
             _ => (palette.hover_rgb, 25.),
         };
         let overlay = |color| match a {
-            Action::Group(_) | Action::Cache => c.box_at(r, GROUP_RADIUS, color),
+            Action::Tab(_) | Action::Cache => c.box_at(r, GROUP_RADIUS, color),
             Action::Prev | Action::Next => c.pill_half(r, a == Action::Next, color),
             _ => c.pill(r, color),
         };
@@ -501,18 +555,28 @@ impl Panel {
             }
         }
         c.translate(0., CAPTION);
+        self.paint_tabs(c, palette, now);
         if let Some(page) = &self.cache {
             self.paint_cache(c, page, palette);
             return;
         }
-        self.paint_cards(c, palette);
-        c.box_at(
-            [MARGIN, PANEL_TOP, INNER, PANEL_BOTTOM - PANEL_TOP],
-            16.,
-            palette.card,
+        self.select_all.paint(
+            c,
+            SELECT_ALL,
+            "全选",
+            palette,
+            palette.accent[self.media],
+            self.hover.value(Action::SelectAll, now),
         );
-        self.formats.paint(self, c, palette, palette.bg, now);
-        if self.formats.selected() == 1 {
+        if self.media == 1 {
+            self.filmstrip.paint(
+                c,
+                FILMSTRIP,
+                "胶片边框",
+                palette,
+                palette.accent[1],
+                self.hover.value(Action::Filmstrip, now),
+            );
             self.paint_frame_slider(c, palette);
         }
         self.paint_pager(c, palette);
@@ -522,7 +586,7 @@ impl Panel {
             c.pill(
                 r,
                 if on {
-                    palette.tint[self.formats.selected()]
+                    palette.tint[self.media]
                 } else {
                     palette.inactive
                 },
@@ -533,7 +597,7 @@ impl Panel {
                 &e.to_ascii_uppercase(),
                 12.,
                 if on {
-                    palette.accent[self.formats.selected()]
+                    palette.accent[self.media]
                 } else {
                     palette.muted
                 },
@@ -547,7 +611,8 @@ impl Panel {
             APP_ICONS,
             "显示打开应用图标",
             palette,
-            self.hover.value(Action::AppIcons, Instant::now()),
+            palette.accent[0],
+            self.hover.value(Action::AppIcons, now),
         );
         self.paint_save(c, palette);
     }
@@ -555,10 +620,10 @@ impl Panel {
     fn paint_frame_slider(&self, c: &Canvas, palette: &Palette) {
         let percent = self.drag_percent.unwrap_or(self.percent);
         let x = FRAME_START + (FRAME_END - FRAME_START) * f32::from(percent) / 100.;
-        let y = TABS[1] + TABS[3] / 2.;
+        let y = TOOLBAR + ACTION_H / 2.;
         let accent = palette.accent[1];
         c.text(
-            [FRAME_LEFT, TABS[1], 36., TABS[3]],
+            [FRAME_LEFT, TOOLBAR, 36., ACTION_H],
             "取帧",
             13.,
             palette.body,
@@ -573,7 +638,7 @@ impl Panel {
         c.pill([x - 7., y - 7., 14., 14.], accent);
         c.pill([x - 3., y - 3., 6., 6.], palette.card);
         c.text(
-            [FRAME_END + 10., TABS[1], 42., TABS[3]],
+            [FRAME_END + 10., TOOLBAR, 42., ACTION_H],
             &format!("{percent}%"),
             13.,
             accent,
@@ -601,7 +666,7 @@ impl Panel {
         }
         c.text(
             PAGE_LABEL,
-            &format!("{} / {}", self.page + 1, self.pages()),
+            &format!("{} / {}", self.page[self.media] + 1, self.pages()),
             13.,
             palette.text,
             false,
@@ -609,68 +674,74 @@ impl Panel {
         );
     }
 
-    fn paint_cards(&self, c: &Canvas, palette: &Palette) {
-        for (i, action) in [Action::Group(0), Action::Group(1), Action::Cache]
-            .into_iter()
-            .enumerate()
-        {
+    fn paint_tabs(&self, c: &Canvas, palette: &Palette, now: Instant) {
+        let weights = self.tabs.weights(now);
+        let bottom = if self.cache.is_some() {
+            CACHE_BOTTOM
+        } else {
+            PANEL_BOTTOM
+        };
+        let body = [MARGIN, PANEL_TOP, INNER, bottom - PANEL_TOP];
+        let inactive = theme::mix(palette.bg, palette.card, 0.46);
+        if self.tabs.progress.running(now) {
+            c.box_at(body, GROUP_RADIUS, palette.card);
+        }
+        for (i, weight) in weights.into_iter().enumerate() {
             let r = group(i);
-            c.box_at(r, GROUP_RADIUS, palette.card);
-            self.feedback(c, palette, r, action);
-            let x = r[0] + 14.;
-            let mid = r[1] + r[3] * 0.5;
-            let right = r[0] + r[2] - 12.;
-            let label = [x + 32., mid - 24., 100., 24.];
-            let detail = [x + 32., mid + 2., 100., 22.];
+            if weight < 1. {
+                c.box_at(r, GROUP_RADIUS, inactive);
+            }
+            if weight > 0. {
+                let alpha = (weight * 255.).round() as u32;
+                c.tab_panel(
+                    body,
+                    r,
+                    GROUP_RADIUS,
+                    (palette.card & 0xffffff) | (alpha << 24),
+                );
+            }
+        }
+        let mid = MARGIN + CARD_W * 0.5 + (CARD_W + GAP) * TabSlide::position(weights);
+        let accent = theme::mix(palette.accent[0], palette.accent[1], weights[1]);
+        c.pill([mid - 26., TAB_MARK_Y, 52., TAB_MARK_H], accent);
+        for (i, action) in NAV.into_iter().enumerate() {
+            let r = group(i);
+            let mid = r[0] + r[2] * 0.5;
+            if self.tabs.target != i {
+                self.feedback(c, palette, r, action);
+            }
+            let color = theme::mix(
+                palette.body,
+                palette.accent[usize::from(i == 1)],
+                weights[i],
+            );
+            let icon = [Icon::Photo, Icon::Video, Icon::Settings][i];
+            let top = TAB_TEXT_TOP;
+            icon.draw(c, mid - 32., top + 3., 21., color);
             c.text(
-                label,
+                [mid - 6., top, 42., 26.],
                 ["图片", "视频", "缓存"][i],
                 16.,
-                palette.text,
+                color,
                 true,
-                false,
+                true,
             );
-            if action == Action::Cache {
-                Icon::Settings.draw(c, x, mid - 11., 22., palette.text);
-                c.text(
-                    [detail[0], detail[1], right - 16. - detail[0], detail[3]],
-                    &self.usage.total,
-                    13.,
-                    palette.muted,
-                    false,
-                    false,
-                );
-                c.lines(
-                    &[
-                        (right - 10., mid - 5.),
-                        (right - 5., mid),
-                        (right - 10., mid + 5.),
-                    ],
-                    1.8,
-                    palette.muted,
-                );
-                continue;
-            }
-            let col = palette.accent[i];
-            MEDIA_ICONS[i].draw(c, x, mid - 11., 22., col);
-            let values = GROUPS[i].split_whitespace();
-            let n = values.clone().filter(|e| self.selected.contains(e)).count();
+            let detail = if let Some(group) = GROUPS.get(i) {
+                let formats = group.split_whitespace();
+                let count = formats
+                    .clone()
+                    .filter(|ext| self.selected.contains(ext))
+                    .count();
+                format!("{count}/{} 项", formats.count())
+            } else {
+                self.usage.clone()
+            };
             c.text(
-                detail,
-                &format!("{n}/{} 项", values.count()),
+                [r[0], top + 27., r[2], 22.],
+                &detail,
                 13.,
                 palette.muted,
                 false,
-                false,
-            );
-            let status = if n > 0 { col } else { palette.muted };
-            c.pill([right - 44., mid - 3., 6., 6.], status);
-            c.text(
-                [right - 34., r[1], 36., r[3]],
-                if n > 0 { "启用" } else { "关闭" },
-                13.,
-                status,
-                true,
                 true,
             );
         }
@@ -679,11 +750,7 @@ impl Panel {
     fn paint_save(&self, c: &Canvas, palette: &Palette) {
         let mode = self.save_mode();
         let (label, background, foreground) = match mode {
-            SaveMode::Apply => (
-                "应用",
-                palette.primary[self.formats.selected()],
-                palette.ink,
-            ),
+            SaveMode::Apply => ("应用", palette.primary[self.media], palette.ink),
             SaveMode::Cancel => ("取消", palette.cancel, palette.ink),
             SaveMode::Disabled => ("应用", palette.card, palette.disabled),
         };
@@ -729,168 +796,63 @@ impl Panel {
     }
 }
 
-const CACHE_H: f32 = (FOOTER + ACTION_H - GAP) / 2.;
-const SECOND: f32 = CACHE_H + GAP;
-const HEADER_H: f32 = 64.;
+// The cache tab shares the header but needs no format grid or footer.
+const CACHE_TITLE: Rect = [LEFT, TOOLBAR, RIGHT - LEFT, ACTION_H];
 const PATH_H: f32 = ACTION_H + 2. * PILL_INSET;
-const ACTION_W: f32 = 100.;
-const ACTION_GAP: f32 = 8.;
-const fn right_action(y: f32) -> Rect {
-    [RIGHT - ACTION_W, y, ACTION_W, ACTION_H]
-}
-const BACK: Rect = right_action((HEADER_H - ACTION_H) / 2.);
-const fn path_track(y: f32) -> Rect {
-    [LEFT, y + HEADER_H, RIGHT - LEFT, PATH_H]
-}
-const CHANGE_DIR: Rect = {
-    let [x, y, w, h] = pill_content(path_track(0.));
-    [x + w - ACTION_W, y, ACTION_W, h]
-};
-const ROW: f32 = CACHE_H - PAD - ACTION_H;
-const DIR_W: f32 = 108.;
-const CACHE_TITLE_W: f32 = 108.;
-const CACHE_TOGGLE: Rect = [LEFT + CACHE_TITLE_W + ACTION_GAP, BACK[1], DIR_W, ACTION_H];
-const fn directory_button(index: usize, y: f32) -> Rect {
-    [
-        LEFT + (DIR_W + ACTION_GAP) * index as f32,
-        y + ROW,
-        DIR_W,
-        ACTION_H,
-    ]
-}
-fn path_label(y: f32) -> Rect {
-    let start = LEFT + PAD;
-    let end = if y == 0. {
-        CHANGE_DIR[0] - ACTION_GAP
-    } else {
-        RIGHT - PAD
-    };
-    [start, y + HEADER_H, end - start, PATH_H]
-}
-const fn clear_button(y: f32) -> Rect {
-    right_action(y + ROW)
-}
-const fn cache_size(y: f32) -> Rect {
-    let clear = clear_button(y);
-    let open = directory_button(1, y);
-    let left = open[0] + open[2] + GAP;
-    [left, clear[1], clear[0] - ACTION_GAP - left, clear[3]]
-}
-const CACHE_BUTTONS: [(Rect, Tool, &str); 7] = [
-    (BACK, Tool::Back, "返回"),
-    (CHANGE_DIR, Tool::Pick, "更改"),
-    (directory_button(0, 0.), Tool::Reset, "恢复默认"),
-    (directory_button(1, 0.), Tool::Open, "打开目录"),
-    (clear_button(0.), Tool::Clear, "清除"),
-    (directory_button(0, SECOND), Tool::OpenSystem, "打开目录"),
-    (clear_button(SECOND), Tool::ClearSystem, "清除"),
+const CACHE_PATH: Rect = [LEFT, TOOLBAR + ACTION_H + GAP, RIGHT - LEFT, PATH_H];
+const CACHE_ROW: f32 = CACHE_PATH[1] + CACHE_PATH[3] + GAP;
+const CACHE_BOTTOM: f32 = CACHE_ROW + ACTION_H + PAD;
+const CACHE_BUTTONS: [(Rect, Tool, &str); 2] = [
+    (
+        [LEFT, CACHE_ROW, 116., ACTION_H],
+        Tool::OpenSystem,
+        "打开目录",
+    ),
+    (
+        [RIGHT - 116., CACHE_ROW, 116., ACTION_H],
+        Tool::ClearSystem,
+        "清除缓存",
+    ),
 ];
 impl Panel {
     pub fn update_cache(&mut self, tool: Tool) {
-        if tool == Tool::Back {
-            self.cache = None;
-            return;
+        if tool == Tool::ClearSystem {
+            self.load_cache();
         }
-        self.load_cache();
     }
     fn load_cache(&mut self) {
         let page = CachePage::load();
-        let enabled = page.enabled as u8 as f32;
-        if let Some(previous) = &self.cache {
-            self.cache_motion.set(enabled);
-            if previous.dir != page.dir {
-                self.usage = Usage::default();
-            }
-        } else {
-            self.cache_motion = Motion::new(enabled, 0.42);
-        }
         if let Some(monitor) = &mut self.monitor {
             monitor.measure(page.clone());
         } else {
-            self.usage = Usage::new(None, None);
+            self.usage = crate::cache_settings::size(None);
         }
         self.cache = Some(page);
     }
     fn paint_cache(&self, c: &Canvas, page: &CachePage, palette: &Palette) {
-        for (y, title, path, size) in [
-            (0., "Barrox 缓存", &page.dir, &self.usage.local),
-            (SECOND, "Windows 共享缓存", &page.system, &self.usage.shared),
-        ] {
-            c.box_at([MARGIN, y, INNER, CACHE_H], 16., palette.card);
-            c.text(
-                [
-                    LEFT,
-                    y,
-                    if y == 0. { CACHE_TITLE_W } else { 164. },
-                    HEADER_H,
-                ],
-                title,
-                17.,
-                palette.text,
-                true,
-                false,
-            );
-            c.right_text(cache_size(y), size, palette.muted);
-            c.pill(path_track(y), palette.bg);
-            c.path_text(path_label(y), &path.to_string_lossy(), palette.text);
-        }
-        let enabled = page.enabled;
-        self.feedback(c, palette, CACHE_TOGGLE, Action::CacheTool(Tool::Toggle));
-        let (track, thumb) = switch_geometry(CACHE_TOGGLE, self.cache_motion.value());
-        c.pill(
-            track,
-            if enabled {
-                palette.accent[0]
-            } else {
-                palette.track
-            },
-        );
-        c.pill(thumb, if enabled { palette.bg } else { palette.thumb });
-        let label_x = track[0] + track[2] + ACTION_GAP;
         c.text(
-            [
-                label_x,
-                CACHE_TOGGLE[1],
-                CACHE_TOGGLE[0] + CACHE_TOGGLE[2] - label_x,
-                CACHE_TOGGLE[3],
-            ],
-            if enabled { "已开启" } else { "已关闭" },
-            13.,
-            if enabled {
-                palette.accent[0]
-            } else {
-                palette.muted
-            },
-            false,
+            CACHE_TITLE,
+            "Windows 缩略图缓存",
+            17.,
+            palette.text,
             true,
+            false,
         );
-        c.text(
-            [BACK[0], SECOND, ACTION_W, HEADER_H],
-            "系统管理",
-            13.,
-            palette.muted,
-            false,
-            true,
+        c.pill(CACHE_PATH, palette.bg);
+        let [x, y, w, h] = CACHE_PATH;
+        c.path_text(
+            [x + PAD, y, w - 2. * PAD, h],
+            &page.system.to_string_lossy(),
+            palette.text,
         );
         for (r, tool, label) in CACHE_BUTTONS {
-            let (bg, fg) = match tool {
-                Tool::Pick | Tool::Back => (None, palette.accent[0]),
-                Tool::Clear | Tool::ClearSystem => (Some(palette.warning_bg), palette.warning),
-                _ => (Some(palette.button), palette.text),
+            let (icon, bg, fg) = match tool {
+                Tool::OpenSystem => (Icon::Open, palette.button, palette.text),
+                Tool::ClearSystem => (Icon::Clear, palette.warning_bg, palette.warning),
             };
-            if let Some(fill) = bg {
-                c.pill(r, fill);
-            }
+            c.pill(r, bg);
             self.feedback(c, palette, r, Action::CacheTool(tool));
-            let icon = match tool {
-                Tool::Pick => Icon::Pick,
-                Tool::Reset => Icon::Reset,
-                Tool::Open | Tool::OpenSystem => Icon::Open,
-                Tool::Clear | Tool::ClearSystem => Icon::Clear,
-                Tool::Back => Icon::Back,
-                Tool::Toggle => continue,
-            };
-            icon.label(c, r, label, fg, tool == Tool::Back);
+            icon.label(c, r, label, fg, false);
         }
     }
 }
@@ -932,6 +894,20 @@ mod tests {
         p.commit(|s| Ok(s.clone()));
         assert_eq!(p.save_mode(), SaveMode::Disabled);
     }
+    #[test]
+    fn preview_refresh_applies_the_same_formats_once() {
+        let mut p = Panel::from_saved(Selection::from(["mp4", "jpg"]));
+        p.refresh_provider = true;
+        assert_eq!(p.save_mode(), SaveMode::Apply);
+        p.commit(|_| Err(std::io::Error::other("busy")));
+        assert_eq!(p.save_mode(), SaveMode::Apply);
+        p.commit(|s| {
+            assert_eq!(s, &Selection::from(["mp4", "jpg"]));
+            Ok(s.clone())
+        });
+        assert_eq!(p.save_mode(), SaveMode::Cancel);
+    }
+
     #[test]
     fn save_button_includes_status_in_one_hit_area() {
         let mut p = Panel::from_saved(Selection::new());
@@ -1006,7 +982,7 @@ mod tests {
         assert!(panel.hit(window_button(0)[0] + 1., top + 1.) == Some(Action::Minimize));
     }
     #[test]
-    fn both_pills_stretch_recoil_and_settle_in_either_direction() {
+    fn segmented_pill_stretches_recoils_and_settles_in_either_direction() {
         for (from, to) in [(0., 1.), (1., 0.)] {
             let motion = Motion {
                 from,
@@ -1014,8 +990,7 @@ mod tests {
                 ..Motion::new(from, 0.42)
             };
             let mid = motion.sample(0.30);
-            assert_eq!(switch_geometry(CACHE_TOGGLE, mid).1[2], 29.);
-            assert_eq!(indicator(TABS, mid)[2], segment(TABS, 0)[2] + 26.);
+            assert_eq!(indicator(THEMES, mid)[2], segment(THEMES, 0)[2] + 26.);
             assert_eq!(motion.sample(0.), from);
             assert_eq!(motion.sample(0.60), to);
             assert!((motion.sample(0.80) - to).abs() > 0.06);
@@ -1024,22 +999,18 @@ mod tests {
             for step in 0..=100 {
                 let t = motion.sample(step as f32 / 100.);
                 assert!((0.0..=1.0).contains(&t));
-                let (track, thumb) = switch_geometry(CACHE_TOGGLE, t);
-                assert!(thumb[0] >= track[0] + 3.);
-                assert!(thumb[0] + thumb[2] <= track[0] + track[2] - 3.);
             }
         }
     }
     #[test]
-    fn both_segmented_controls_keep_their_inset_during_motion() {
-        for track in [TABS, THEMES] {
-            for step in -20..=120 {
-                let [x, y, w, h] = indicator(track, step as f32 / 100.);
-                assert!(x >= track[0] + 3.);
-                assert!(x + w <= track[0] + track[2] - 3.);
-                assert_eq!(y, track[1] + 3.);
-                assert_eq!(h, track[3] - 6.);
-            }
+    fn theme_control_keeps_its_inset_during_motion() {
+        let track = THEMES;
+        for step in -20..=120 {
+            let [x, y, w, h] = indicator(track, step as f32 / 100.);
+            assert!(x >= track[0] + 3.);
+            assert!(x + w <= track[0] + track[2] - 3.);
+            assert_eq!(y, track[1] + 3.);
+            assert_eq!(h, track[3] - 6.);
         }
     }
 
@@ -1067,44 +1038,93 @@ mod tests {
                 assert_eq!(p.mode(), mode);
                 assert_eq!(p.saved, saved);
                 assert_eq!(p.selected, selected);
-                assert_eq!((p.formats.selected(), p.page), (1, 1));
+                assert_eq!((p.media, p.page[p.media]), (1, 1));
             }
         }
     }
 
     #[test]
-    fn cache_switch_keeps_inset_through_motion() {
-        for step in -20..=120 {
-            let (track, thumb) = switch_geometry(CACHE_TOGGLE, step as f32 / 100.);
-            assert_eq!(track[2], 47.);
-            let left = thumb[0] - track[0];
-            let right = track[2] - left - thumb[2];
-            assert!(left >= 3. && right >= 3.);
-            assert_eq!(thumb[1] - track[1], 3.);
-            assert_eq!(track[1] + track[3] - thumb[1] - thumb[3], 3.);
-            if step <= 0 {
-                assert_eq!(left, 3.);
-            }
-            if step >= 100 {
-                assert_eq!(right, 3.);
+    fn tab_animation_is_continuous_on_reversal_and_skips_unselected_tabs() {
+        let now = Instant::now();
+        let mut tabs = TabSlide::settled(0);
+        assert!(!tabs.progress.running(now));
+        tabs.select(2, now);
+        let mid = now + Duration::from_millis(150);
+        assert_eq!(tabs.weights(mid), [0.5, 0., 0.5]);
+        assert_eq!(TabSlide::position(tabs.weights(mid)), 1.);
+        tabs.select(0, mid);
+        assert_eq!(tabs.weights(mid), [0.5, 0., 0.5]);
+        let reverse = mid + Duration::from_millis(75);
+        let before = tabs.weights(reverse);
+        assert!(TabSlide::position(before) < 1.);
+        tabs.select(1, reverse);
+        assert_eq!(before, tabs.weights(reverse));
+        tabs.select(1, reverse + Duration::from_millis(150));
+        let end = reverse + Duration::from_millis(301);
+        assert_eq!(tabs.weights(end), [0., 1., 0.]);
+        assert!(!tabs.progress.running(end));
+    }
+
+    #[test]
+    fn tabs_preserve_selection_and_each_page() {
+        let mut p = Panel::from_saved(Selection::from(["png", "mp4"]));
+        p.act(Action::Next);
+        for i in [1, 2, 0, 0, 2, 1] {
+            let [x, y, w, h] = group(i);
+            for point in [x + 2., x + w / 2., x + w - 2.] {
+                let action = p.hit(point, CAPTION + y + h / 2.).unwrap();
+                assert!(action == NAV[i]);
+                p.act(action);
+                assert_eq!(p.cache.is_some(), i == 2);
+                if i < 2 {
+                    assert_eq!(p.media, i);
+                    assert_eq!(p.page[i], 1 - i);
+                }
+                assert_eq!(p.selected, p.saved);
             }
         }
     }
     #[test]
-    fn clicking_card_or_status_toggles_only_that_group() {
-        let mut p = Panel::from_saved(Selection::new());
-        p.selected.clear();
+    fn select_all_covers_the_current_category_across_pages() {
         for i in 0..2 {
-            let [x, y, w, h] = group(i);
-            for (point, enabled) in [(x + w - PAD - 24., true), (x + w / 2., false)] {
-                let a = p.hit(point, CAPTION + y + h / 2.).unwrap();
-                assert!(a == Action::Group(i));
-                p.act(a);
-                assert_eq!(Panel::on(&p.selected, i), enabled);
-                assert!(!Panel::on(&p.selected, 1 - i));
-                assert!(p.saved.is_empty());
-                assert!(!p.moving());
+            let mut p = Panel::from_saved(Selection::from(["png", "mp4"]));
+            p.act(Action::Tab(i));
+            p.act(Action::Next);
+            let [x, y, w, h] = SELECT_ALL;
+            let action = p.hit(x + w / 2., CAPTION + y + h / 2.).unwrap();
+            assert!(action == Action::SelectAll);
+            assert!(!p.select_all.checked());
+            let other = ["mp4", "png"][i];
+            p.act(action);
+            assert!(p.select_all.checked());
+            assert!(Panel::all_selected(&p.selected, i));
+            assert_eq!(p.selected.len(), GROUPS[i].split_whitespace().count() + 1);
+            p.act(action);
+            assert_eq!(p.selected, Selection::from([other]));
+            assert!(!p.select_all.checked());
+            assert_eq!(p.page[i], 1);
+            p.act(action);
+            p.act(Action::Chip(GROUPS[i].split_whitespace().next().unwrap()));
+            assert!(!p.select_all.checked());
+            p.act(Action::Tab(1 - i));
+            assert!(!p.select_all.checked());
+        }
+    }
+    #[test]
+    fn filmstrip_is_video_only_and_separate_from_select_all_and_frame() {
+        let mut p = Panel::from_saved(Selection::new());
+        let [x, y, w, h] = FILMSTRIP;
+        for i in 0..2 {
+            p.act(Action::Tab(i));
+            for dx in [1., w / 2., w - 1.] {
+                assert!(
+                    p.hit(x + dx, CAPTION + y + h / 2.) == (i == 1).then_some(Action::Filmstrip)
+                );
             }
+        }
+        const {
+            assert!(SELECT_ALL[0] + SELECT_ALL[2] < FILMSTRIP[0]);
+            assert!(FILMSTRIP[0] + FILMSTRIP[2] < FRAME_LEFT);
         }
     }
     #[test]
@@ -1134,9 +1154,9 @@ mod tests {
             let prev = p.hit(x + w / 2. - 1., y + h / 2.).unwrap();
             let next = p.hit(x + w / 2. + 1., y + h / 2.).unwrap();
             p.act(prev);
-            assert_eq!(p.page, p.pages() - 1);
+            assert_eq!(p.page[p.media], p.pages() - 1);
             p.act(next);
-            assert_eq!(p.page, 0);
+            assert_eq!(p.page[p.media], 0);
             assert_eq!(p.selected, p.saved);
         }
     }
@@ -1144,41 +1164,14 @@ mod tests {
     #[test]
     fn cache_header_and_action_rows_are_separate() {
         const {
-            assert!(BACK[1] >= 0. && BACK[1] + BACK[3] <= HEADER_H);
+            assert!(CACHE_BOTTOM < FOOTER);
         }
-        let local = path_label(0.);
-        assert_eq!(local[0] + local[2] + ACTION_GAP, CHANGE_DIR[0]);
-        let system = path_label(SECOND);
-        assert_eq!(system[0], local[0]);
-        assert_eq!(system[0] + system[2] + PAD, RIGHT);
-        for button in [clear_button(0.), clear_button(SECOND)] {
-            assert_eq!(button[0], BACK[0]);
-            assert_eq!(button[2..], BACK[2..]);
-        }
-        let [x, y, w, h] = path_track(0.);
-        let [bx, by, bw, bh] = CHANGE_DIR;
-        assert_eq!([bw, bh], [ACTION_W, ACTION_H]);
-        assert_eq!([by - y, y + h - by - bh, x + w - bx - bw], [PILL_INSET; 3]);
-        assert_eq!(CHANGE_DIR[1] + CHANGE_DIR[3] / 2., HEADER_H + PATH_H / 2.);
-        assert!(system[2] > local[2]);
-        assert_eq!(CACHE_TOGGLE[1], BACK[1]);
-        const {
-            assert!(CACHE_TOGGLE[0] > LEFT + CACHE_TITLE_W);
-        }
-        const {
-            assert!(CACHE_TOGGLE[0] + CACHE_TOGGLE[2] < BACK[0]);
-        }
-        assert_eq!(SECOND + CACHE_H, FOOTER + ACTION_H);
-        for y in [0., SECOND] {
-            let size = cache_size(y);
-            let clear = clear_button(y);
-            assert_eq!(size[1], clear[1]);
-            assert_eq!(size[3], clear[3]);
-            assert_eq!(size[0] + size[2] + ACTION_GAP, clear[0]);
-            assert_eq!(clear[0], BACK[0]);
-            assert!(clear[1] >= y + HEADER_H + PATH_H + GAP);
-            assert_eq!(clear[1] + clear[3] + PAD, y + CACHE_H);
-        }
+        assert_eq!(CACHE_TITLE[1], SELECT_ALL[1]);
+        assert_eq!(CACHE_TITLE[1] + CACHE_TITLE[3] + GAP, CACHE_PATH[1]);
+        assert_eq!(CACHE_PATH[1] + CACHE_PATH[3] + GAP, CACHE_ROW);
+        assert_eq!(CACHE_BUTTONS[0].0[0], LEFT);
+        assert_eq!(CACHE_BUTTONS[1].0[0] + CACHE_BUTTONS[1].0[2], RIGHT);
+        assert_eq!(CACHE_ROW + ACTION_H + PAD, CACHE_BOTTOM);
     }
 
     #[test]
@@ -1202,8 +1195,8 @@ mod tests {
     fn controls_share_edges_and_gaps() {
         for i in 0..2 {
             let card = group(i);
-            assert_eq!(card[2..], CACHE[2..]);
-            assert_eq!(card[0] + card[2] + CARD_GAP, group(i + 1)[0]);
+            assert_eq!(card[2..], group(2)[2..]);
+            assert_eq!(card[0] + card[2] + GAP, group(i + 1)[0]);
         }
         for r in [THEMES, APP_ICONS, SAVE] {
             assert_eq!(r[1], FOOTER);
@@ -1213,10 +1206,12 @@ mod tests {
         assert_eq!(group(0)[0], THEMES[0]);
         assert_eq!((CAPTION - ICON_SIDE) / 2., MARGIN);
         assert_eq!(WIDTH as f32 - SAVE[0] - SAVE[2], MARGIN);
-        assert_eq!(BACK[0] + BACK[2], RIGHT);
+        assert_eq!(PANEL_TOP - CARD_H, GAP);
+        assert_eq!(TOOLBAR - PANEL_TOP, PAD / 2.);
+        assert_eq!((WIDTH, HEIGHT), (640, 422));
         assert_eq!(WIDTH as f32 - INNER, 2. * MARGIN);
-        assert_eq!(CACHE[0] + CACHE[2], SAVE[0] + SAVE[2]);
-        assert_eq!(chip(0)[0], TABS[0]);
+        assert_eq!(group(2)[0] + group(2)[2], SAVE[0] + SAVE[2]);
+        assert_eq!(chip(0)[0], SELECT_ALL[0]);
         assert_eq!(chip(5)[0] + CHIP_W, PAGER[0] + PAGER[2]);
         assert_eq!(chip(23)[1] + CHIP_H + PAD, PANEL_BOTTOM);
         assert_eq!(FOOTER - PANEL_BOTTOM, GAP);
@@ -1239,7 +1234,7 @@ mod tests {
             }
         }
         assert_eq!(p.selected, registry::formats().collect());
-        p.act(Action::Group(1));
+        p.act(Action::SelectAll);
         assert!(p.selected.contains("heic") && !p.selected.contains("mov"));
         p.act(Action::Chip("mov"));
         p.act(Action::Tab(0));
@@ -1255,38 +1250,32 @@ fn cache_navigation_preserves_selection() {
     p.act(Action::Chip("mov"));
     p.act(Action::Tab(1));
     p.act(Action::Next);
-    assert!(p.hit(CACHE[0] + CARD_W / 2., CAPTION + CARD_H / 2.) == Some(Action::Cache));
+    assert!(p.hit(group(2)[0] + CARD_W / 2., CAPTION + CARD_H / 2.) == Some(Action::Cache));
     assert!(p
         .hit(THEMES[0] + THEMES[2] + GAP / 2., CAPTION + FOOTER + 20.)
         .is_none());
     p.act(Action::Cache);
+    assert!(crate::frame::MAIN.contains(LEFT, CAPTION + CACHE_ROW + ACTION_H));
+    for [x, y, w, h] in [THEMES, APP_ICONS, SAVE] {
+        assert!(p.hit(x + w / 2., CAPTION + y + h / 2.).is_none());
+    }
     p.act(Action::Next);
-    p.act(Action::Group(1));
-    for y in [0., SECOND] {
-        let [x, top, w, h] = cache_size(y);
+    p.act(Action::SelectAll);
+    for [x, top, w, h] in [CACHE_TITLE, CACHE_PATH] {
         assert!(p.hit(x + w / 2., CAPTION + top + h / 2.).is_none());
     }
-    let [x, y, w, h] = CACHE_TOGGLE;
-    for point in [x + 12., x + w - 12.] {
-        assert!(p.hit(point, CAPTION + y + h / 2.) == Some(Action::CacheTool(Tool::Toggle)));
-    }
-    assert!(p.hit(BACK[0] - 40., CAPTION + HEADER_H / 2.).is_none());
-    assert!(p.hit(LEFT + 12., CAPTION + HEADER_H / 2.).is_none());
-    assert!(
-        p.hit(LEFT + 12., CAPTION + ROW + ACTION_H / 2.) == Some(Action::CacheTool(Tool::Reset))
-    );
-    let pick_x = CHANGE_DIR[0] + CHANGE_DIR[2] / 2.;
-    let pick_y = CAPTION + HEADER_H + PATH_H / 2.;
-    assert!(p.hit(pick_x, pick_y) == Some(Action::CacheTool(Tool::Pick)));
-    assert!(p.hit(RIGHT - 1., pick_y).is_none());
-    assert!(p.hit(RIGHT - PILL_INSET - 1., pick_y) == Some(Action::CacheTool(Tool::Pick)));
-    assert!(p.hit(pick_x, pick_y + SECOND).is_none());
+    assert!(p
+        .hit(LEFT + 128., CAPTION + TOOLBAR + ACTION_H / 2.)
+        .is_none());
+    assert!(p
+        .hit(RIGHT - 20., CAPTION + CACHE_PATH[1] + PATH_H / 2.)
+        .is_none());
     for (r, t, _) in CACHE_BUTTONS {
         assert!(p.hit(r[0] + 2., CAPTION + r[1] + 2.) == Some(Action::CacheTool(t)));
     }
-    p.update_cache(Tool::Back);
-    assert_eq!(p.page, 1);
-    assert_eq!(p.formats.selected(), 1);
+    p.act(p.media_tab());
+    assert_eq!(p.page[p.media], 1);
+    assert_eq!(p.media, 1);
     assert_eq!(p.selected.len(), 1);
     assert!(p.selected.contains("mov"));
 }

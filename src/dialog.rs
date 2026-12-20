@@ -8,7 +8,6 @@ use crate::{
     theme::{Mode, Palette},
 };
 use std::{
-    path::Path,
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
@@ -32,7 +31,6 @@ const CLOSE: Rect = [WIDTH - 48., 18., 30., 30.];
 pub enum Kind {
     Update,
     Clear,
-    Change,
     Error,
 }
 
@@ -48,7 +46,6 @@ struct Dialog {
     kind: Kind,
     title: &'static str,
     body: String,
-    path: Option<String>,
     hover: Hover<Button>,
     fade: Fade,
     pressed: Option<Button>,
@@ -56,28 +53,20 @@ struct Dialog {
     result: Option<bool>,
 }
 
-pub fn confirm(
-    owner: HWND,
-    mode: Mode,
-    kind: Kind,
-    title: &'static str,
-    body: &str,
-    path: Option<&Path>,
-) -> bool {
-    Dialog::new(mode, kind, title, body.into(), path).show(owner)
+pub fn confirm(owner: HWND, mode: Mode, kind: Kind, title: &'static str, body: &str) -> bool {
+    Dialog::new(mode, kind, title, body.into()).show(owner)
 }
 pub fn error(owner: HWND, mode: Mode, title: &'static str, body: String) {
-    Dialog::new(mode, Kind::Error, title, body, None).show(owner);
+    Dialog::new(mode, Kind::Error, title, body).show(owner);
 }
 
 impl Dialog {
-    fn new(mode: Mode, kind: Kind, title: &'static str, body: String, path: Option<&Path>) -> Self {
+    fn new(mode: Mode, kind: Kind, title: &'static str, body: String) -> Self {
         Self {
             colors: Palette::at(mode.position()),
             kind,
             title,
             body,
-            path: path.map(|p| p.display().to_string()),
             hover: Hover::default(),
             fade: Fade::new(0., 1., Instant::now(), OPEN),
             pressed: None,
@@ -104,11 +93,7 @@ impl Dialog {
     fn shape(&self) -> Shape {
         Shape {
             width: WIDTH,
-            height: if self.path.is_some() {
-                242.
-            } else {
-                198. + self.extra_height()
-            },
+            height: 198. + self.extra_height(),
         }
     }
     fn rect(&self, button: Button) -> Rect {
@@ -186,13 +171,6 @@ impl Dialog {
                 "清除",
                 Icon::Clear,
             ),
-            Kind::Change => (
-                Icon::Pick,
-                palette.accent[0],
-                palette.tint[0],
-                "切换目录",
-                Icon::Apply,
-            ),
             Kind::Error => (
                 Icon::Cancel,
                 palette.warning,
@@ -217,24 +195,12 @@ impl Dialog {
         for d in [-4.5, 4.5] {
             c.lines(&[(x - 4.5, y + d), (x + 4.5, y - d)], 1.5, palette.muted);
         }
-        let body_height = if self.path.is_some() {
-            52.
-        } else {
-            66. + self.extra_height()
-        };
+        let body_height = 66. + self.extra_height();
         c.paragraph(
             [PAD, 68., WIDTH - 2. * PAD, body_height],
             &self.body,
             palette.body,
         );
-        if let Some(path) = &self.path {
-            c.box_at([PAD, 128., WIDTH - 2. * PAD, 36.], 9., palette.bg);
-            c.path_text(
-                [PAD + 10., 128., WIDTH - 2. * PAD - 20., 36.],
-                path,
-                palette.text,
-            );
-        }
         for b in [Button::Cancel, Button::Accept] {
             if self.kind == Kind::Error && b == Button::Cancel {
                 continue;
@@ -516,7 +482,7 @@ mod tests {
     use super::*;
     #[test]
     fn outside_press_cancels_even_during_opening() {
-        let mut d = Dialog::new(Mode::Dark, Kind::Clear, "确认", String::new(), None);
+        let mut d = Dialog::new(Mode::Dark, Kind::Clear, "确认", String::new());
         let start = Instant::now();
         d.fade = Fade::new(0., 1., start, OPEN);
         let mid = start + OPEN / 2;
@@ -558,21 +524,15 @@ mod tests {
 
     #[test]
     fn confirm_requires_explicit_choice() {
-        for kind in [Kind::Clear, Kind::Change, Kind::Update] {
-            let mut d = Dialog::new(Mode::Dark, kind, "确认", String::new(), None);
+        for kind in [Kind::Clear, Kind::Update] {
+            let mut d = Dialog::new(Mode::Dark, kind, "确认", String::new());
             d.key(VK_RETURN);
             assert_eq!(d.result, Some(false));
-            let mut d = Dialog::new(
-                Mode::Dark,
-                kind,
-                "确认",
-                String::new(),
-                Some(Path::new("D:\\")),
-            );
+            let mut d = Dialog::new(Mode::Dark, kind, "确认", String::new());
             d.key(VK_TAB);
             d.key(VK_ESCAPE);
             assert_eq!(d.result, Some(false));
-            let mut d = Dialog::new(Mode::Dark, kind, "确认", String::new(), None);
+            let mut d = Dialog::new(Mode::Dark, kind, "确认", String::new());
             d.key(VK_RIGHT);
             d.key(VK_RETURN);
             assert_eq!(d.result, Some(true));
@@ -580,9 +540,9 @@ mod tests {
     }
     #[test]
     fn click_regions_follow_dialog_height() {
-        for path in [None, Some(Path::new("D:\\"))] {
-            for kind in [Kind::Clear, Kind::Change, Kind::Update, Kind::Error] {
-                let d = Dialog::new(Mode::Dark, kind, "确认", String::new(), path);
+        for body in ["确认", "1\n2\n3\n4\n5"] {
+            for kind in [Kind::Clear, Kind::Update, Kind::Error] {
+                let d = Dialog::new(Mode::Dark, kind, "确认", body.into());
                 for b in [Button::Accept, Button::Cancel, Button::Close] {
                     let [x, y, w, h] = d.rect(b);
                     let hit = d.hit(x + w / 2., y + h / 2.);

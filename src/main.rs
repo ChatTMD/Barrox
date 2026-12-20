@@ -1,5 +1,4 @@
 #![windows_subsystem = "windows"]
-mod cache;
 mod cache_settings;
 mod checkbox;
 mod dialog;
@@ -12,6 +11,7 @@ mod panel;
 mod registry;
 mod theme;
 mod update;
+mod video_settings;
 
 use panel::{Action, Panel};
 use std::ptr::{null, null_mut};
@@ -164,7 +164,6 @@ unsafe fn trigger(hwnd: HWND, ptr: *mut Panel, action: Action) {
                     dialog::Kind::Update,
                     "发现 Barrox 新版本",
                     &body,
-                    None,
                 ) {
                     return;
                 }
@@ -178,6 +177,13 @@ unsafe fn trigger(hwnd: HWND, ptr: *mut Panel, action: Action) {
         Action::Close => {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return;
+        }
+        Action::Filmstrip => {
+            let wanted = !(*ptr).filmstrip.checked();
+            match registry::save_filmstrip(wanted) {
+                Ok(()) => (*ptr).filmstrip.set_checked(wanted, Instant::now()),
+                Err(e) => dialog::error(hwnd, (*ptr).mode(), "无法保存胶片边框设置", e.to_string()),
+            }
         }
         Action::AppIcons => {
             let wanted = !(*ptr).app_icons.checked();
@@ -245,7 +251,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         WM_CREATE => {
             (*state).monitor = cache_settings::Monitor::start(hwnd).ok();
             if (*state).monitor.is_none() {
-                (*state).usage = cache_settings::Usage::new(None, None);
+                (*state).usage = cache_settings::size(None);
             }
         }
         cache_settings::USAGE_READY => {
@@ -403,9 +409,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             }
         }
         WM_KEYDOWN => match wp as u16 {
-            VK_ESCAPE if (*state).cache.is_some() => {
-                trigger(hwnd, state, Action::CacheTool(cache_settings::Tool::Back))
-            }
+            VK_ESCAPE if (*state).cache.is_some() => trigger(hwnd, state, (*state).media_tab()),
             VK_ESCAPE => {
                 DestroyWindow(hwnd);
             }
@@ -515,31 +519,62 @@ fn main() {
 
 #[cfg(test)]
 #[test]
+fn cache_navigation_keeps_window_bounds() {
+    unsafe {
+        let mut panel = Panel::from_saved(registry::Selection::new());
+        let SIZE { cx, cy } = frame::MAIN.size(GetDpiForSystem());
+        // Exercise native navigation without showing the app or starting its workers.
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED,
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            48,
+            64,
+            cx,
+            cy,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!hwnd.is_null());
+        let state = &raw mut panel;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+        let bounds = || {
+            let mut rect = RECT::default();
+            assert_ne!(GetWindowRect(hwnd, &mut rect), 0);
+            (rect.left, rect.top, rect.right, rect.bottom)
+        };
+        let initial = bounds();
+        for (tab, escape) in [(1, false), (0, true), (1, true)] {
+            trigger(hwnd, state, Action::Tab(tab));
+            assert_eq!(bounds(), initial);
+            trigger(hwnd, state, Action::Cache);
+            assert!((*state).cache.is_some());
+            assert_eq!(bounds(), initial);
+            if escape {
+                window(hwnd, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+            } else {
+                trigger(hwnd, state, Action::Tab(1 - tab));
+            }
+            assert!((*state).cache.is_none());
+            assert!((*state).media_tab() == Action::Tab(if escape { tab } else { 1 - tab }));
+            assert_eq!(bounds(), initial);
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(hwnd);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn render_settings() {
     unsafe {
         let token = start_graphics();
         let dc = GetDC(null_mut());
         let mem = CreateCompatibleDC(dc);
-        // Render at 200% with the same transparent frame as the layered window.
-        const DPI: u32 = 192;
-        const SCALE: f32 = DPI as f32 / 96.;
         const PARGB: i32 = 0x000e200b;
-        let SIZE { cx, cy } = frame::MAIN.size(DPI);
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: cx,
-                biHeight: -cy,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = null_mut();
-        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        assert!(!bitmap.is_null() && !mem.is_null());
         let mut panel = Panel::from_saved(registry::Selection::new());
         for (index, path) in [
             (0, w!("target/settings.png")),
@@ -550,6 +585,13 @@ fn render_settings() {
             (5, w!("target/settings-partial.png")),
             (6, w!("target/settings-empty.png")),
             (7, w!("target/settings-edited.png")),
+            (8, w!("target/settings-cache-96.png")),
+            (9, w!("target/settings-cache-120.png")),
+            (10, w!("target/settings-cache-144.png")),
+            (11, w!("target/settings-96.png")),
+            (12, w!("target/settings-video-96.png")),
+            (13, w!("target/settings-video-120.png")),
+            (14, w!("target/settings-video-144.png")),
         ] {
             if index == 7 {
                 panel = Panel::from_saved(registry::formats().collect());
@@ -560,42 +602,79 @@ fn render_settings() {
             }
             if index == 6 {
                 panel = Panel::from_saved(registry::Selection::new());
-                panel.act(Action::Group(0));
-                panel.act(Action::Group(1));
+                panel.act(Action::SelectAll);
+                panel.act(Action::Tab(1));
+                panel.act(Action::SelectAll);
+                panel.act(Action::Tab(0));
             }
             if index == 4 {
                 panel = Panel::from_saved(registry::formats().collect());
                 panel.app_icons = checkbox::Checkbox::new(true);
             }
-            if index == 2 {
+            if index == 2 || (8..=10).contains(&index) {
                 panel = Panel::from_saved(registry::Selection::new());
+                if index == 9 {
+                    panel.restore_theme(theme::Mode::Light);
+                }
                 panel.act(Action::Cache);
                 let p = panel.cache.as_mut().unwrap();
-                p.dir = r"C:\Users\User\AppData\LocalLow\barrox-thumbnails-v1".into();
                 p.system = r"C:\Users\User\AppData\Local\Microsoft\Windows\Explorer".into();
             }
             if index == 3 {
-                panel.update_cache(cache_settings::Tool::Back);
+                panel.act(panel.media_tab());
                 panel.hover.set(
                     Some(Action::Close),
                     Instant::now() - std::time::Duration::from_secs(1),
                 );
             }
+            if index >= 11 {
+                panel = Panel::from_saved(registry::Selection::new());
+                if index >= 12 {
+                    panel.act(Action::Tab(1));
+                    panel.percent = 100;
+                }
+            }
             if index == 1 {
                 panel.restore_theme(theme::Mode::Light);
-                panel.show_video_page();
+                panel.act(Action::Tab(1));
             }
-            panel.usage = cache_settings::Usage::new(Some(0), Some(5 * 1024 * 1024));
+            panel.settle_tabs();
+            panel.usage = cache_settings::size(Some(5 * 1024 * 1024));
+            // Use the live window shape at each scale. README images use 200%.
+            let dpi = match index {
+                8 | 11 | 12 => 96,
+                9 | 13 => 120,
+                10 | 14 => 144,
+                _ => 192,
+            };
+            let scale = dpi as f32 / 96.;
+            let shape = frame::MAIN;
+            let SIZE { cx, cy } = shape.size(dpi);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: cx,
+                    biHeight: -cy,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!bitmap.is_null() && !mem.is_null());
             let old = SelectObject(mem, bitmap);
             {
-                let canvas = draw::Canvas::new(mem, SCALE);
+                let canvas = draw::Canvas::new(mem, scale);
                 canvas.translate(frame::PAD, frame::PAD);
                 panel.paint(&canvas);
             }
             GdiFlush();
             SelectObject(mem, old);
             let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (cx * cy) as usize);
-            frame::MAIN.composite(pixels, cx as usize, SCALE);
+            shape.composite(pixels, cx as usize, scale);
             let mut image = null_mut();
             assert_eq!(
                 GdipCreateBitmapFromScan0(cx, cy, cx * 4, PARGB, bits.cast(), &mut image),
@@ -604,8 +683,8 @@ fn render_settings() {
             let png = windows_sys::core::GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
             assert_eq!(GdipSaveImageToFile(image.cast(), path, &png, null()), 0);
             GdipDisposeImage(image.cast());
+            DeleteObject(bitmap);
         }
-        DeleteObject(bitmap);
         DeleteDC(mem);
         ReleaseDC(null_mut(), dc);
         GdiplusShutdown(token);

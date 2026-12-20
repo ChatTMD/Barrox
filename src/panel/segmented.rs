@@ -1,9 +1,6 @@
 //! Two-option selectors share geometry, hit testing, label styling and motion.
 //! Only the moving pill rebounds. The palette must never flash back at the end.
-use super::{
-    moving_pill, Action, Canvas, Icon, Mode, Motion, Palette, Panel, Rect, MEDIA_ICONS, TABS,
-    THEMES,
-};
+use super::{moving_pill, Action, Canvas, Icon, Mode, Motion, Palette, Panel, Rect, THEMES};
 use crate::{draw::pill_content, hover::Fade, theme::mix};
 use std::time::{Duration, Instant};
 
@@ -32,27 +29,6 @@ pub(super) struct SegmentedControl<T> {
     fade: Fade,
 }
 
-pub(super) fn formats(selected: usize) -> SegmentedControl<usize> {
-    SegmentedControl::new(
-        TABS,
-        [
-            Item {
-                value: 0,
-                icon: MEDIA_ICONS[0],
-                label: "图片格式",
-                accent: 0,
-            },
-            Item {
-                value: 1,
-                icon: MEDIA_ICONS[1],
-                label: "视频格式",
-                accent: 1,
-            },
-        ],
-        Action::Tab,
-        selected,
-    )
-}
 pub(super) fn themes(selected: Mode) -> SegmentedControl<Mode> {
     SegmentedControl::new(
         THEMES,
@@ -144,33 +120,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_selectors_restore_slide_and_reverse_identically() {
-        for (index, first, other) in [(0, Mode::Light, Mode::Dark), (1, Mode::Dark, Mode::Light)] {
-            let mut a = formats(index);
+    fn theme_restores_and_reverses_without_jumping() {
+        for (first, other) in [(Mode::Light, Mode::Dark), (Mode::Dark, Mode::Light)] {
             let mut b = themes(first);
             let start = Instant::now();
             assert_eq!(b.position(start), first.position());
-            assert!(!a.running(start) && !b.running(start));
-            a.select(1 - index, start);
+            assert!(!b.running(start));
             b.select(other, start);
-            for ms in [0, 108, 150, 216, 288, 360] {
-                let now = start + Duration::from_millis(ms);
-                assert_eq!(a.slide.value_at(now), b.slide.value_at(now));
-                assert_eq!(a.position(now), b.position(now));
-                assert_eq!(a.running(now), b.running(now));
-            }
             let mid = start + FADE / 2;
             assert_eq!(b.position(mid), 0.5);
             let before = b.slide.value_at(mid);
-            a.select(index, mid);
             b.select(first, mid);
             assert_eq!(b.slide.value_at(mid), before);
             assert_eq!(b.position(mid), 0.5);
             b.select(first, mid + FADE / 4);
             let end = mid + Duration::from_millis(361);
             assert_eq!(b.position(end), first.position());
-            assert_eq!(a.slide.value_at(end), b.slide.value_at(end));
-            assert!(!a.running(end) && !b.running(end));
+            assert_eq!(first.position(), b.slide.value_at(end));
+            assert!(!b.running(end));
         }
     }
 }

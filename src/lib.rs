@@ -1,8 +1,7 @@
 #![allow(non_snake_case)]
-mod cache;
 mod id;
 mod pixels;
-mod thumb_store;
+mod video_settings;
 use std::{
     cell::OnceCell,
     ffi::c_void,
@@ -58,7 +57,7 @@ impl IThumbnailProvider_Impl for Provider_Impl {
             return Err(E_INVALIDARG.into());
         }
         let stream = self.stream.get().ok_or(E_UNEXPECTED)?;
-        let p = thumb_store::decode(stream, cx.min(2048))?;
+        let p = pixels::decode(stream, cx.min(2048), video_settings::frame_percent())?;
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,

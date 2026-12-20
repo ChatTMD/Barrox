@@ -54,10 +54,10 @@ impl Checkbox {
         [x, y, w, h]: Rect,
         label: &str,
         palette: &Palette,
+        accent: u32,
         hover: f32,
     ) {
         let t = self.progress.value(Instant::now());
-        let accent = palette.accent[0];
         let prefix = SIDE + GAP;
         let left = x + (w - prefix - label.chars().count() as f32 * FONT) * 0.5;
         let (cx, cy) = (left + SIDE * 0.5, y + h * 0.5);

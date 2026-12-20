@@ -1,5 +1,8 @@
+mod adobe;
+
 use std::{
     ffi::c_void,
+    io::{self, SeekFrom},
     ptr::null,
     sync::{Arc, Mutex},
 };
@@ -14,6 +17,40 @@ use windows::{
         },
     },
 };
+
+struct Stream<'a>(&'a IStream);
+impl io::Read for Stream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut n = 0;
+        unsafe {
+            self.0
+                .Read(
+                    buf.as_mut_ptr().cast(),
+                    buf.len().min(u32::MAX as usize) as u32,
+                    Some(&mut n),
+                )
+                .ok()
+                .map_err(io::Error::other)?;
+        }
+        Ok(n as usize)
+    }
+}
+impl io::Seek for Stream<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let (offset, origin) = match pos {
+            SeekFrom::Start(n) => (i64::try_from(n).map_err(io::Error::other)?, STREAM_SEEK_SET),
+            SeekFrom::Current(n) => (n, STREAM_SEEK_CUR),
+            SeekFrom::End(n) => (n, STREAM_SEEK_END),
+        };
+        let mut dest = 0;
+        unsafe {
+            self.0
+                .Seek(offset, origin, Some(&mut dest))
+                .map_err(io::Error::other)?;
+        }
+        Ok(dest)
+    }
+}
 
 pub struct Pixels {
     pub w: u32,
@@ -97,6 +134,16 @@ unsafe fn wic(stream: &IStream, limit: u32) -> Result<Pixels> {
             h = y;
         }
     }
+    Ok(scale_bitmap(&factory, src, w, h, limit)?.orient(exif))
+}
+
+unsafe fn scale_bitmap(
+    factory: &IWICImagingFactory,
+    mut src: IWICBitmapSource,
+    w: u32,
+    h: u32,
+    limit: u32,
+) -> Result<Pixels> {
     if w as u64 * h as u64 > 120_000_000 {
         return Err(E_FAIL.into());
     }
@@ -113,8 +160,75 @@ unsafe fn wic(stream: &IStream, limit: u32) -> Result<Pixels> {
         w: tw,
         h: th,
         bytes,
+    })
+}
+
+// WIC is faster on small and highly compressible PNGs. For dense images,
+// decompress once with fdeflate, keeping the same WIC filter and alpha conversion.
+unsafe fn dense_png(s: &IStream, head: &[u8], limit: u32) -> Option<Pixels> {
+    use std::io::Read as _;
+    let mut stat = STATSTG::default();
+    s.Stat(&mut stat, STATFLAG_NONAME).ok()?;
+    let (format, channels) = png_layout(head, stat.cbSize)?;
+    s.Seek(0, STREAM_SEEK_SET, None).ok()?;
+    let mut decoder = png::Decoder::new(Stream(s).take(stat.cbSize));
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if info.animation_control.is_some()
+        || info.trns.is_some()
+        || info.exif_metadata.is_some()
+        || info.interlaced
+        || info.bit_depth != png::BitDepth::Eight
+        || info.color_type.samples() != channels
+        || reader.output_buffer_size() > 48 * 1024 * 1024
+    {
+        return None;
     }
-    .orient(exif))
+    let mut raw = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut raw).ok()?;
+    reader.finish().ok()?;
+    let factory: IWICImagingFactory =
+        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+    let bitmap = factory
+        .CreateBitmapFromMemory(
+            frame.width,
+            frame.height,
+            &format,
+            frame.line_size as u32,
+            &raw,
+        )
+        .ok()?;
+    scale_bitmap(
+        &factory,
+        bitmap.cast().ok()?,
+        frame.width,
+        frame.height,
+        limit,
+    )
+    .ok()
+}
+
+fn png_layout(head: &[u8], size: u64) -> Option<(GUID, usize)> {
+    if !(256 * 1024..=48 * 1024 * 1024).contains(&size)
+        || head.get(12..16)? != b"IHDR"
+        || *head.get(24)? != 8
+        || *head.get(28)? != 0
+    {
+        return None;
+    }
+    let (format, channels) = match head[25] {
+        0 => (GUID_WICPixelFormat8bppGray, 1),
+        2 => (GUID_WICPixelFormat24bppRGB, 3),
+        6 => (GUID_WICPixelFormat32bppRGBA, 4),
+        _ => return None,
+    };
+    let w = u32::from_be_bytes(head[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(head[20..24].try_into().ok()?);
+    let pixels = w as u64 * h as u64;
+    (pixels > 0 && pixels <= 48 * 1024 * 1024 / channels as u64 && pixels <= size * 3)
+        .then_some((format, channels))
 }
 
 type Read = unsafe extern "C" fn(*const IStream, *mut c_void, i32) -> i32;
@@ -233,6 +347,28 @@ unsafe fn svg(s: &IStream, limit: u32) -> Result<Pixels> {
         bytes,
     })
 }
+// RAF stores the offset and length of a developed JPEG in its fixed header.
+// Avoid probing the sensor data when the camera preview is large enough.
+unsafe fn raf_preview(s: &IStream, head: &[u8], limit: u32) -> Option<Pixels> {
+    let offset = u32::from_be_bytes(head.get(84..88)?.try_into().ok()?);
+    let len = u32::from_be_bytes(head.get(88..92)?.try_into().ok()?);
+    if offset < 92 || !(4..=8 * 1024 * 1024).contains(&len) {
+        return None;
+    }
+    s.Seek(offset.into(), STREAM_SEEK_SET, None).ok()?;
+    let mut buf = vec![0; len as usize];
+    let mut n = 0;
+    s.Read(buf.as_mut_ptr().cast(), len, Some(&mut n))
+        .ok()
+        .ok()?;
+    if n != len || !buf.starts_with(&[255, 216, 255]) {
+        return None;
+    }
+    let stream = windows::Win32::UI::Shell::SHCreateMemStream(Some(&buf))?;
+    let p = wic(&stream, limit).ok()?;
+    (p.w.max(p.h) >= limit).then_some(p)
+}
+
 // Some camera formats ship a standalone JPEG before their sensor data.
 // Keep the scan bounded, even if the stream is malformed or on remote storage.
 unsafe fn preview(s: &IStream, limit: u32) -> Result<Pixels> {
@@ -250,12 +386,7 @@ unsafe fn preview(s: &IStream, limit: u32) -> Result<Pixels> {
     .ok()?;
     bytes.truncate(got as usize);
     let mut best = None;
-    for (offset, _) in bytes
-        .windows(3)
-        .enumerate()
-        .filter(|(_, sig)| *sig == [255, 216, 255])
-        .take(5)
-    {
+    for offset in memchr::memmem::find_iter(&bytes, &[255, 216, 255]).take(5) {
         if let Some(stream) = SHCreateMemStream(Some(&bytes[offset..])) {
             if let Ok(p) = wic(&stream, limit) {
                 if p.w.max(p.h) >= limit {
@@ -336,10 +467,41 @@ unsafe fn jpeg_xl(s: &IStream, limit: u32) -> Result<Pixels> {
 pub fn decode(s: &IStream, limit: u32, percent: u8) -> Result<Pixels> {
     unsafe {
         s.Seek(0, STREAM_SEEK_SET, None)?;
-        let mut head = [0u8; 64];
+        let mut head = [0u8; 92];
         let mut got = 0;
-        s.Read(head.as_mut_ptr().cast(), 64, Some(&mut got)).ok()?;
+        s.Read(head.as_mut_ptr().cast(), head.len() as u32, Some(&mut got))
+            .ok()?;
         let head = &head[..got as usize];
+        if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+            if let Some(p) = dense_png(s, head, limit) {
+                return Ok(p);
+            }
+        }
+        let mut raf_fallback = None;
+        if head.starts_with(b"FUJIFILMCCD-RAW") {
+            if let Some(p) = raf_preview(s, head, limit) {
+                return Ok(p);
+            }
+            // Broken or missing RAF indexes can make RAW codec probing very
+            // slow. Keep a small preview only as a fallback for WIC failure.
+            if let Ok(p) = preview(s, limit) {
+                if p.w.max(p.h) >= limit {
+                    return Ok(p);
+                }
+                raf_fallback = Some(p);
+            }
+        }
+        if head.starts_with(b"8BPS") {
+            if let Some(p) = adobe::photoshop(s, limit) {
+                return Ok(p);
+            }
+            // Other color modes may still be supported by WIC or FFmpeg.
+        } else if head.starts_with(b"%PDF-")
+            || head.starts_with(b"%!PS")
+            || head.starts_with(&[0xc5, 0xd0, 0xd3, 0xc6])
+        {
+            return adobe::illustration(s, head, limit);
+        }
         if head.starts_with(&[0xff, 0x0a])
             || head.starts_with(&[0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10])
         {
@@ -359,10 +521,14 @@ pub fn decode(s: &IStream, limit: u32, percent: u8) -> Result<Pixels> {
         }
         s.Seek(0, STREAM_SEEK_SET, None)?;
         let bitmap = wic(s, limit);
+        if bitmap.is_err() {
+            if let Some(p) = raf_fallback {
+                return Ok(p);
+            }
+        }
         if bitmap.is_err()
             && (head.starts_with(b"II")
                 || head.starts_with(b"MM")
-                || head.starts_with(b"FUJIFILMCCD-RAW")
                 || head.starts_with(b"FOVb")
                 || head.get(8..12) == Some(b"crx "))
         {
@@ -424,6 +590,56 @@ fn media(s: &IStream, limit: u32, percent: u8) -> Result<Pixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_png_matches_wic_including_partial_alpha() {
+        use windows::Win32::UI::Shell::SHCreateMemStream;
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            for color in [
+                png::ColorType::Rgb,
+                png::ColorType::Rgba,
+                png::ColorType::Grayscale,
+            ] {
+                let mut state = 1234567u32;
+                let data: Vec<_> = (0..683 * 431 * color.samples())
+                    .map(|_| {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (state >> 24) as u8
+                    })
+                    .collect();
+                let mut encoded = Vec::new();
+                let mut encoder = png::Encoder::new(&mut encoded, 683, 431);
+                encoder.set_color(color);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&data)
+                    .unwrap();
+                let stream = SHCreateMemStream(Some(&encoded)).unwrap();
+                let expected = wic(&stream, 173).unwrap();
+                let fast = dense_png(&stream, &encoded[..92], 173).unwrap();
+                assert_eq!((fast.w, fast.h), (expected.w, expected.h));
+                assert!(fast.bytes == expected.bytes);
+                let truncated = SHCreateMemStream(Some(&encoded[..encoded.len() - 100])).unwrap();
+                assert!(dense_png(&truncated, &encoded[..92], 173).is_none());
+            }
+            CoUninitialize();
+        }
+    }
+    #[test]
+    fn png_bounds_and_format_gates() {
+        let mut head = *b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x04\0\0\0\x04\0\x08\x06\0\0\0";
+        assert!(png_layout(&head, 1 << 20).is_some());
+        assert!(png_layout(&head[..25], 1 << 20).is_none());
+        assert!(png_layout(&head, 65536).is_none());
+        for (i, val) in [(24, 16), (25, 3), (28, 1), (16, 255)] {
+            let old = head[i];
+            head[i] = val;
+            assert!(png_layout(&head, 1 << 20).is_none());
+            head[i] = old;
+        }
+    }
     #[test]
     fn bounds() {
         assert_eq!(fit(9, 16, 8), (5, 8));

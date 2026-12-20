@@ -12,12 +12,9 @@ pub enum Icon {
     Settings,
     Apply,
     Cancel,
-    Pick,
-    Reset,
     Update,
     Open,
     Clear,
-    Back,
 }
 
 impl Icon {
@@ -25,7 +22,7 @@ impl Icon {
         let (size, gap) = match self {
             Self::Photo | Self::Video | Self::Sun | Self::Moon => (13., 5.),
             Self::Update => (13., 6.),
-            Self::Apply | Self::Cancel | Self::Back => (15., 7.),
+            Self::Apply | Self::Cancel => (15., 7.),
             _ => (14., 7.),
         };
         let prefix = 16. + gap;
@@ -144,7 +141,7 @@ impl Icon {
                     line(5.8, 10.2, 10.2, 5.8);
                 }
             }
-            Self::Pick | Self::Open => {
+            Self::Open => {
                 line(1., 12., 1., 4.);
                 arc(2.5, 4., 1.5, 180., 90.);
                 line(2.5, 2.5, 6., 2.5);
@@ -155,12 +152,7 @@ impl Icon {
                 arc(13.5, 12., 1.5, 0., 90.);
                 line(13.5, 13.5, 2.5, 13.5);
                 arc(2.5, 12., 1.5, 90., 90.);
-                if self == Self::Pick {
-                    line(8., 7., 8., 11.);
-                    line(6., 9., 10., 9.);
-                } else {
-                    line(1., 6.8, 15., 6.8);
-                }
+                line(1., 6.8, 15., 6.8);
             }
             Self::Clear => {
                 line(1.7, 4., 14.3, 4.);
@@ -172,16 +164,6 @@ impl Icon {
                 line(5.5, 14.5, 10.5, 14.5);
                 line(6.6, 7., 6.6, 11.);
                 line(9.4, 7., 9.4, 11.);
-            }
-            Self::Reset => {
-                arc(8., 8., 6., 145., -300.);
-                line(2., 2., 2., 5.7);
-                line(2., 5.7, 5.7, 5.7);
-            }
-            Self::Back => {
-                line(1.5, 8., 14.5, 8.);
-                line(1.5, 8., 7., 2.5);
-                line(1.5, 8., 7., 13.5);
             }
         }
     }

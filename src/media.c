@@ -68,9 +68,11 @@ static AVCodecContext *decoder(AVStream *s, int64_t target) {
     if (!c || c->type != AVMEDIA_TYPE_VIDEO) return NULL;
     AVCodecContext *ctx = avcodec_alloc_context3(c);
     if (!ctx) return NULL;
-    ctx->thread_count = 2;
-    ctx->thread_type = FF_THREAD_SLICE;
     int64_t pixels=(int64_t)p->width*p->height;
+    // For a single small picture, starting slice workers costs more than
+    // decoding it inline. Keep the seek and high-resolution paths intact.
+    ctx->thread_count = target==AV_NOPTS_VALUE && pixels>0 && pixels<1280*720 ? 1 : 2;
+    ctx->thread_type = FF_THREAD_SLICE;
     // Large HEIC stills and the first HEVC pictures can use parallel
     // slices without waiting for later frames.
     if(p->codec_id==AV_CODEC_ID_HEVC && pixels>=1280*720 && near_start(s,target)) {
@@ -115,7 +117,8 @@ static int av1_frame(const AVCodecParameters *par, const AVPacket *pkt, AVFrame 
     if(!pkt || pkt->size<=0 || pkt->size>64*1024*1024) return 0;
     Dav1dSettings opts;
     dav1d_default_settings(&opts);
-    opts.n_threads=2;
+    int64_t pixels=(int64_t)par->width*par->height;
+    opts.n_threads=pixels>0 && pixels<1280*720 ? 1 : 2;
     opts.max_frame_delay=1;
     opts.frame_size_limit=100000000;
     Dav1dContext *ctx=video ? *video : NULL;
